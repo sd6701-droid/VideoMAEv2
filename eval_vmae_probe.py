@@ -315,6 +315,15 @@ class SSv2Dataset(torch.utils.data.Dataset):
         for a in ann:
             tmpl = a["template"].replace("[", "").replace("]", "")
             self.samples.append((os.path.join(video_dir, f"{a['id']}.{ext}"), label_map[tmpl]))
+        # fail fast on a wrong --data-root / --video-ext instead of inside a DataLoader worker
+        probe = random.Random(0).sample(self.samples, min(20, len(self.samples)))
+        missing = [p for p, _ in probe if not os.path.isfile(p)]
+        if len(missing) == len(probe):
+            raise FileNotFoundError(
+                f"none of {len(probe)} sampled videos exist, e.g. {missing[0]}. Check --data-root "
+                f"(folder holding <id>.{ext}) and --video-ext; the paths in pretrain_train.txt show the real folder.")
+        if missing:
+            print(f"[data] WARNING {len(missing)}/{len(probe)} sampled videos missing, e.g. {missing[0]}")
         self.frames, self.frame_step, self.img_size, self.train = frames, frame_step, img_size, train
         self.mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
         self.std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
