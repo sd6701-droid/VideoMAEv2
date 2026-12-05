@@ -58,9 +58,17 @@ def parse_args(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--out-dir", type=str, default="results/vmae_probe")
-    ap.add_argument("--wandb", action="store_true")
-    ap.add_argument("--wandb-project", type=str, default="vmae-probe")
-    ap.add_argument("--run-name", type=str, default=None)
+
+    # --- Weights & Biases (on by default; same flags as the pretraining runs) ---
+    ap.add_argument("--wandb-project", type=str, default="videomaev2")
+    ap.add_argument("--wandb-entity", type=str, default=None)
+    ap.add_argument("--wandb-run-name", "--run-name", dest="wandb_run_name", type=str, default=None,
+                    help="default: <mode>_<ckpt dir>_<ckpt stem>")
+    ap.add_argument("--wandb-run-id", type=str, default=None, help="continue an existing run")
+    ap.add_argument("--wandb-tags", type=str, nargs="+", default=None)
+    ap.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online",
+                    help="offline if compute nodes have no internet (then `wandb sync`)")
+    ap.add_argument("--wandb-log-every", type=int, default=20, help="train iterations between step logs")
 
     # --- encoder / checkpoint ---
     ap.add_argument("--checkpoint", type=str, default=None, help="local path or URL")
@@ -165,8 +173,9 @@ def load_checkpoint_state_dict(ckpt_path, model_key, model_prefix="auto"):
             sd = ckpt[k]
             print(f"[ckpt] using state_dict under key '{k}'")
             break
-    if isinstance(ckpt, dict) and "epoch" in ckpt:
-        print(f"[ckpt] epoch {ckpt['epoch']}")
+    ckpt_epoch = ckpt.get("epoch") if isinstance(ckpt, dict) else None
+    if ckpt_epoch is not None:
+        print(f"[ckpt] epoch {ckpt_epoch}")
 
     # generic wrappers first
     for wrap in ("module.", "backbone."):
@@ -182,7 +191,7 @@ def load_checkpoint_state_dict(ckpt_path, model_key, model_prefix="auto"):
     sd = {k: v for k, v in sd.items() if not k.startswith(_DROP_PREFIXES)}
     if "patch_embed.proj.weight" not in sd:
         raise KeyError(f"no 'patch_embed.proj.weight' after prefix handling; sample keys: {list(sd)[:10]}")
-    return sd
+    return sd, ckpt_epoch
 
 
 def infer_arch(state_dict):
@@ -231,7 +240,7 @@ def build_encoder(args, device):
     """Build frozen VideoMAEv2 encoder. Returns (encoder, info)."""
     from models import modeling_finetune                        # needs timm; repo root on sys.path
 
-    sd = load_checkpoint_state_dict(args.checkpoint, args.model_key, args.model_prefix)
+    sd, ckpt_epoch = load_checkpoint_state_dict(args.checkpoint, args.model_key, args.model_prefix)
     arch = infer_arch(sd)
 
     model_name = args.model
@@ -277,7 +286,7 @@ def build_encoder(args, device):
     n_tokens = (args.frames // arch["tubelet_size"]) * (args.img_size // arch["patch_size"]) ** 2
     info = dict(embed_dim=arch["embed_dim"], patch_size=arch["patch_size"],
                 tubelet_size=arch["tubelet_size"], depth=arch["depth"], model=model_name,
-                token_norm=token_norm, num_tokens=n_tokens)
+                token_norm=token_norm, num_tokens=n_tokens, ckpt_epoch=ckpt_epoch)
     return enc, info
 
 
@@ -394,6 +403,44 @@ def encode(encoder, clip, token_index=None):
 
 
 # ----------------------------------------------------------------------------------------------
+# Weights & Biases
+# ----------------------------------------------------------------------------------------------
+def init_wandb(args, info, mode, ckpt_path, run_id=None):
+    """Start one W&B run for this probe + checkpoint. Returns the run, or None if disabled.
+
+    Step metrics: 'step/*' vs global_step (train iterations), 'epoch/*' vs epoch, 'knn/*' vs ckpt_epoch.
+    """
+    if args.wandb_mode == "disabled":
+        return None
+    try:
+        import wandb
+    except ImportError as e:
+        raise ImportError("wandb is not installed: `pip install wandb`, or pass --wandb-mode disabled") from e
+
+    ckpt_dir = os.path.basename(os.path.dirname(os.path.abspath(ckpt_path))) if "://" not in ckpt_path else ""
+    stem = os.path.splitext(os.path.basename(ckpt_path.rstrip("/")))[0]
+    name = args.wandb_run_name or "_".join(x for x in (mode, ckpt_dir, stem) if x)
+    config = {k: v for k, v in vars(args).items()
+              if isinstance(v, (str, int, float, bool, list, tuple, type(None)))}
+    config.update({f"encoder/{k}": v for k, v in info.items()})
+    config.update(probe=mode, checkpoint=ckpt_path, ckpt_dir=ckpt_dir, ckpt_epoch=info.get("ckpt_epoch"))
+    run_id = run_id or args.wandb_run_id
+    run = wandb.init(
+        project=args.wandb_project, entity=args.wandb_entity, name=name,
+        id=run_id, resume="allow" if run_id else None,
+        tags=list(args.wandb_tags or []) + ["probe", mode, "ssv2"],
+        mode=args.wandb_mode, dir=args.out_dir, config=config, reinit=True)
+    run.define_metric("global_step")
+    run.define_metric("epoch")
+    run.define_metric("ckpt_epoch")
+    run.define_metric("step/*", step_metric="global_step")
+    run.define_metric("epoch/*", step_metric="epoch")
+    run.define_metric("knn/*", step_metric="ckpt_epoch")
+    print(f"[wandb] run {run.name} ({run.id}) mode={args.wandb_mode}")
+    return run
+
+
+# ----------------------------------------------------------------------------------------------
 # Linear probe
 # ----------------------------------------------------------------------------------------------
 class ProbeHead(nn.Module):
@@ -435,9 +482,12 @@ def accuracy(logits, target, topk=(1, 5)):
     return [int(hit[:, :min(k, maxk)].any(dim=1).sum()) for k in topk]
 
 
-def run_epoch(encoder, head, loader, optimizer, device, token_index, train, epoch=0, log_every=50):
+def run_epoch(encoder, head, loader, optimizer, device, token_index, train, epoch=0, log_every=50,
+              wb=None, wb_log_every=20):
     """One pass. Encoder forward under no_grad (inside encode), head forward/backward if train.
 
+    If wb is given and train=True, logs step/{loss,top1,top5,lr} every wb_log_every iterations
+    against global_step = epoch * len(loader) + it.
     Returns dict(loss, top1, top5): loss averaged per sample, top-k in %.
     """
     head.train(train)
@@ -463,6 +513,10 @@ def run_epoch(encoder, head, loader, optimizer, device, token_index, train, epoc
         tot_top1 += c1
         tot_top5 += c5
         n += bs
+        if wb is not None and train and wb_log_every and it % wb_log_every == 0:
+            wb.log({"global_step": epoch * len(loader) + it, "step/loss": loss.item(),
+                    "step/top1": 100.0 * c1 / bs, "step/top5": 100.0 * c5 / bs,
+                    "step/lr": optimizer.param_groups[0]["lr"]})
         if log_every and it % log_every == 0:
             print(f"[ep {epoch}] {tag} it {it}/{len(loader)} loss {tot_loss / n:.4f} "
                   f"top1 {100 * tot_top1 / n:.2f} top5 {100 * tot_top5 / n:.2f}", flush=True)
@@ -471,11 +525,12 @@ def run_epoch(encoder, head, loader, optimizer, device, token_index, train, epoc
     return dict(loss=tot_loss / n, top1=100.0 * tot_top1 / n, top5=100.0 * tot_top5 / n)
 
 
-def save_checkpoint(path, head, optimizer, epoch, best_top1):
+def save_checkpoint(path, head, optimizer, epoch, best_top1, best_epoch=None, wandb_run_id=None):
     """Write head + optimizer + epoch + best; tmp file + rename so a crash never leaves a broken file."""
     tmp = path + ".tmp"
     torch.save(dict(head=head.state_dict(), optimizer=optimizer.state_dict(),
-                    epoch=epoch, best_top1=best_top1), tmp)
+                    epoch=epoch, best_top1=best_top1, best_epoch=best_epoch,
+                    wandb_run_id=wandb_run_id), tmp)
     os.replace(tmp, path)
 
 
@@ -498,27 +553,29 @@ def run_linear_probe(args, encoder, info, device):
     best_path = os.path.join(args.out_dir, "best_head.pth")
     log_path = os.path.join(args.out_dir, "log.jsonl")
 
-    start_epoch, best = 0, 0.0
+    start_epoch, best, best_epoch, run_id = 0, 0.0, None, None
     if args.resume and os.path.isfile(last_path):
         ck = torch.load(last_path, map_location="cpu")
         head.load_state_dict(ck["head"])
         optimizer.load_state_dict(ck["optimizer"])
         start_epoch, best = ck["epoch"] + 1, ck["best_top1"]
+        best_epoch, run_id = ck.get("best_epoch"), ck.get("wandb_run_id")
         print(f"resumed from {last_path}: finished epoch {ck['epoch']}, best {best:.2f}")
 
-    wb = None
-    if args.wandb:
-        import wandb
-        wb = wandb.init(project=args.wandb_project, name=args.run_name, config=vars(args))
+    wb = init_wandb(args, info, "linear", args.checkpoint, run_id=run_id)
+    if wb is not None:
+        wb.summary["n_train"], wb.summary["n_val"] = len(train_loader.dataset), len(val_loader.dataset)
 
     for epoch in range(start_epoch, args.epochs):
-        tr = run_epoch(encoder, head, train_loader, optimizer, device, token_index, True, epoch)
+        tr = run_epoch(encoder, head, train_loader, optimizer, device, token_index, True, epoch,
+                       wb=wb, wb_log_every=args.wandb_log_every)
         va = run_epoch(encoder, head, val_loader, None, device, token_index, False, epoch)
 
         if va["top1"] > best:
-            best = va["top1"]
+            best, best_epoch = va["top1"], epoch
             torch.save(head.state_dict(), best_path)
-        save_checkpoint(last_path, head, optimizer, epoch, best)
+        save_checkpoint(last_path, head, optimizer, epoch, best, best_epoch,
+                        wandb_run_id=wb.id if wb is not None else None)
 
         rec = dict(epoch=epoch,
                    **{f"train_{k}": v for k, v in tr.items()},
@@ -527,11 +584,11 @@ def run_linear_probe(args, encoder, info, device):
         print(json.dumps(rec), flush=True)
         with open(log_path, "a") as f:
             f.write(json.dumps(rec) + "\n")
-        if wb:
-            wb.log(rec, step=epoch)
+        if wb is not None:
+            wb.log({"epoch": epoch, **{f"epoch/{k}": v for k, v in rec.items() if k != "epoch"}})
+            wb.summary["best_val_top1"], wb.summary["best_epoch"] = best, best_epoch
 
-    if wb:
-        wb.summary["best_val_top1"] = best
+    if wb is not None:
         wb.finish()
     return best
 
@@ -623,11 +680,16 @@ def run_knn_probe(args, encoder, info, device, ckpt_path):
         json.dump(results, f, indent=2)
     print(f"wrote {out_path}")
 
-    if args.wandb:
+    wb = init_wandb(args, info, "knn", ckpt_path)
+    if wb is not None:
+        flat = {f"knn/k{k}/{m}": v for k, d in per_k.items() for m, v in d.items()}
+        wb.log({"ckpt_epoch": info.get("ckpt_epoch") or 0, **flat})
+        wb.summary.update(flat)
+        wb.summary["n_train"], wb.summary["n_val"] = results["n_train"], results["n_val"]
         import wandb
-        wb = wandb.init(project=args.wandb_project, name=args.run_name or f"knn_{stem}",
-                        config=vars(args), reinit=True)
-        wb.log({f"knn/k{k}/{m}": v for k, d in per_k.items() for m, v in d.items()})
+        table = wandb.Table(columns=["k", "top1", "top5", "mean_per_class_top1"],
+                            data=[[k, d["top1"], d["top5"], d["mean_per_class_top1"]] for k, d in per_k.items()])
+        wb.log({"knn/table": table})
         wb.finish()
 
     return results
