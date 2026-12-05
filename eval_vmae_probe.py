@@ -6,14 +6,15 @@ PLAN
 ====
 Shared front half (both modes)
   1. parse_args / load_yaml_config : yaml keys = CLI flags with '-' -> '_', CLI overrides yaml.
-  2. build_encoder                 : load VideoMAEv2 ckpt -> models/modeling_finetune.VisionTransformer,
-                                     wrap so forward returns patch tokens [B, N, D] (no pooling, no head),
+  2. build_encoder                 : rebuild the pretraining model (models/modeling_pretrain, e.g.
+                                     pretrain_videomae_small_patch16_224), load the ckpt strictly, keep only
+                                     .encoder (decoder dropped); forward_features with no mask -> [B, N, D],
                                      freeze (eval + requires_grad=False). Returns (encoder, info).
   3. build_loader                  : SSv2 train/val, 16 frames, frame_step 2, 224px, ImageNet mean/std.
                                      train: RandomResizedCrop scale (0.3,1.0), ratio (0.75,1.35), NO hflip.
                                      val  : deterministic resize + center crop.
                                      Yields (clip [B,3,T,H,W], label [B]).
-  4. encode                        : bf16 autocast + no_grad -> tokens [B, N, D], N = (T/tubelet)*(H/p)^2
+  4. encode                        : bf16 autocast + no_grad -> tokens [B, N, D], N = (T/tubelet)*(H/p)^2 (number of tokens)
                                      (1568 for tubelet 2, patch 16, 224px). Optional --frame-indices.
 
 Linear probe (--mode linear)
@@ -30,10 +31,11 @@ kNN probe (--mode knn)
   7. run_knn_probe                 : top-1, top-5, mean-per-class top-1 per k -> json (+ optional W&B).
 
 VideoMAEv2-specific checks (step 2)
-  - weights key: 'model' / 'module' (finetune) or 'model' with 'encoder.' prefix (pretrain ckpt).
-  - tubelet 2, patch 16 by default; infer from patch_embed.proj.weight [D, C, t, p, p].
-  - pos_embed is a fixed sinusoid table (not a parameter) -> missing key is expected.
-  - --token-norm: which norm to apply to returned tokens (encoder 'norm', 'fc_norm', or none).
+  - pretrain ckpts only: weights under 'model' as encoder.* / decoder.* / encoder_to_decoder.* / mask_token,
+    plus the pretraining 'args' (model, decoder_depth, num_frames, tubelet_size).
+  - tubelet / patch / embed dim read from encoder.patch_embed.proj.weight [D, C, t, p, p].
+  - pos_embed is a fixed sinusoid table (not a parameter), so it is not in the ckpt.
+  - tokens = encoder.forward_features(x, mask=all False): after the encoder's final 'norm'.
 """
 import argparse
 import json
@@ -75,14 +77,11 @@ def parse_args(argv=None):
     ap.add_argument("--checkpoints", type=str, nargs="+", default=None,
                     help="kNN only: evaluate several checkpoints in sequence")
     ap.add_argument("--model", type=str, default="auto",
-                    help="factory name in models/modeling_finetune.py; 'auto' = pick from embed dim")
+                    help="factory in models/modeling_pretrain.py, e.g. pretrain_videomae_small_patch16_224; "
+                         "'auto' = from ckpt args, else from embed dim")
+    ap.add_argument("--decoder-depth", type=int, default=None,
+                    help="default: ckpt args, else counted from decoder weights")
     ap.add_argument("--model-key", type=str, default="model|module", help="'|'-separated keys to try")
-    ap.add_argument("--model-prefix", type=str, default="auto",
-                    help="prefix to strip, e.g. 'encoder.'; 'auto' = detect ('' for none)")
-    ap.add_argument("--tubelet-size", type=int, default=2)
-    ap.add_argument("--patch-size", type=int, default=16)
-    ap.add_argument("--token-norm", choices=["auto", "norm", "fc_norm", "none"], default="auto",
-                    help="norm applied to returned tokens; auto = fc_norm if the ckpt has it, else norm")
     ap.add_argument("--frame-indices", type=int, nargs="+", default=None,
                     help="keep only tokens of these frames (default: all)")
 
@@ -148,16 +147,10 @@ def set_seed(seed):
 # ----------------------------------------------------------------------------------------------
 # 2. Encoder
 # ----------------------------------------------------------------------------------------------
-_DROP_PREFIXES = ("decoder", "encoder_to_decoder", "mask_token", "head.")
-_V2_FACTORIES = {384: "vit_small_patch16_224", 768: "vit_base_patch16_224",
-                 1024: "vit_large_patch16_224", 1280: "vit_huge_patch16_224",
-                 1408: "vit_giant_patch14_224"}
+def load_raw_checkpoint(ckpt_path, model_key):
+    """torch.load + pick the state_dict. Returns (full_state_dict, ckpt_epoch, ckpt_args or None).
 
-
-def load_checkpoint_state_dict(ckpt_path, model_key, model_prefix="auto"):
-    """Return a clean encoder state_dict (keys like 'patch_embed.proj.weight', 'blocks.0....').
-
-    Handles finetune ckpts ({'model': vit sd}) and pretrain ckpts ({'model': {'encoder.*', 'decoder.*', ...}}).
+    Strips wrapper prefixes ('module.', 'backbone.', '_orig_mod.' from torch.compile).
     """
     if ckpt_path.startswith(("http://", "https://")):
         ckpt = torch.hub.load_state_dict_from_url(ckpt_path, map_location="cpu")
@@ -174,119 +167,85 @@ def load_checkpoint_state_dict(ckpt_path, model_key, model_prefix="auto"):
             print(f"[ckpt] using state_dict under key '{k}'")
             break
     ckpt_epoch = ckpt.get("epoch") if isinstance(ckpt, dict) else None
+    ckpt_args = ckpt.get("args") if isinstance(ckpt, dict) else None
     if ckpt_epoch is not None:
         print(f"[ckpt] epoch {ckpt_epoch}")
 
-    # generic wrappers first
+    sd = {k.replace("_orig_mod.", ""): v for k, v in sd.items()}
     for wrap in ("module.", "backbone."):
         if all(k.startswith(wrap) for k in sd):
             sd = {k[len(wrap):]: v for k, v in sd.items()}
-
-    if model_prefix == "auto":
-        model_prefix = "encoder." if "encoder.patch_embed.proj.weight" in sd else ""
-    if model_prefix:
-        sd = {k[len(model_prefix):]: v for k, v in sd.items() if k.startswith(model_prefix)}
-        print(f"[ckpt] stripped prefix '{model_prefix}'")
-
-    sd = {k: v for k, v in sd.items() if not k.startswith(_DROP_PREFIXES)}
-    if "patch_embed.proj.weight" not in sd:
-        raise KeyError(f"no 'patch_embed.proj.weight' after prefix handling; sample keys: {list(sd)[:10]}")
-    return sd, ckpt_epoch
+    return sd, ckpt_epoch, ckpt_args
 
 
-def infer_arch(state_dict):
-    """Read arch from weights. patch_embed.proj.weight is [D, C, t, p, p]."""
-    D, C, t, p, _ = state_dict["patch_embed.proj.weight"].shape
-    depth = len({int(k.split(".")[1]) for k in state_dict if k.startswith("blocks.")})
-    return dict(
-        embed_dim=D, in_chans=C, tubelet_size=t, patch_size=p, depth=depth,
-        has_fc_norm="fc_norm.weight" in state_dict,
-        has_norm="norm.weight" in state_dict,
-        learnable_pos_emb="pos_embed" in state_dict,
-        layer_scale="blocks.0.gamma_1" in state_dict,
-        cos_attn="blocks.0.attn.scale" in state_dict,
-    )
 
 
-class TokenEncoder(nn.Module):
-    """Wraps modeling_finetune.VisionTransformer to return patch tokens [B, N, D].
+_PRETRAIN_FACTORIES = {384: "pretrain_videomae_small_patch16_224", 768: "pretrain_videomae_base_patch16_224",
+                       1024: "pretrain_videomae_large_patch16_224", 1280: "pretrain_videomae_huge_patch16_224",
+                       1408: "pretrain_videomae_giant_patch14_224"}
 
-    Mirrors VisionTransformer.forward_features but stops before pooling:
-      patch_embed -> + pos_embed -> pos_drop -> blocks -> optional norm (per token_norm)
-    No CLS token; token order is (t, h, w).
+
+class PretrainEncoder(nn.Module):
+    """PretrainVisionTransformer.encoder with nothing masked -> all patch tokens [B, N, D].
+
+    Calls the repo's own PretrainVisionTransformerEncoder.forward_features(x, mask): patch_embed
+    -> + sinusoid pos_embed -> blocks -> norm. No CLS token; token order is (t, h, w).
     """
 
-    def __init__(self, vit, token_norm="norm"):
+    def __init__(self, encoder):
         super().__init__()
-        self.vit = vit
-        self.token_norm = token_norm
+        self.encoder = encoder
 
     def forward(self, x):                                        # [B, 3, T, H, W]
-        v = self.vit
-        x = v.patch_embed(x)                                     # [B, N, D]
-        if v.pos_embed is not None:
-            x = x + v.pos_embed.type_as(x).to(x.device)          # [1, N, D] broadcast
-        x = v.pos_drop(x)
-        for blk in v.blocks:
-            x = blk(x)
-        if self.token_norm == "norm":
-            x = v.norm(x)
-        elif self.token_norm == "fc_norm":
-            x = v.fc_norm(x)
-        return x
+        mask = torch.zeros(x.size(0), self.encoder.patch_embed.num_patches,
+                           dtype=torch.bool, device=x.device)    # False = visible
+        return self.encoder.forward_features(x, mask)            # [B, N, D]
 
 
 def build_encoder(args, device):
-    """Build frozen VideoMAEv2 encoder. Returns (encoder, info)."""
-    from models import modeling_finetune                        # needs timm; repo root on sys.path
+    """Build the frozen VideoMAEv2 encoder. Returns (encoder, info).
 
-    sd, ckpt_epoch = load_checkpoint_state_dict(args.checkpoint, args.model_key, args.model_prefix)
-    arch = infer_arch(sd)
+    Same model call as run_mae_pretraining.py (create_model(args.model, all_frames, tubelet_size,
+    decoder_depth)), using the args saved in the checkpoint; load the WHOLE checkpoint with
+    strict=True, then keep only model.encoder (decoder, encoder_to_decoder, mask_token dropped).
+    """
+    from models import modeling_pretrain                        # needs timm; repo root on sys.path
 
-    model_name = args.model
-    if model_name == "auto":
-        if arch["embed_dim"] not in _V2_FACTORIES:
-            raise ValueError(f"no factory for embed_dim {arch['embed_dim']}; pass --model")
-        model_name = _V2_FACTORIES[arch["embed_dim"]]
+    sd, ckpt_epoch, ck = load_raw_checkpoint(args.checkpoint, args.model_key)
+    if "encoder.patch_embed.proj.weight" not in sd:
+        raise KeyError("not a VideoMAEv2 pretrain checkpoint (no 'encoder.*' keys under the model key)")
 
-    token_norm = args.token_norm
-    if token_norm == "auto":
-        token_norm = "fc_norm" if arch["has_fc_norm"] else ("norm" if arch["has_norm"] else "none")
-    if token_norm == "fc_norm" and not arch["has_fc_norm"]:
-        raise ValueError("--token-norm fc_norm but checkpoint has no fc_norm (pretrain ckpts only have 'norm')")
-    if token_norm == "norm" and not arch["has_norm"]:
-        raise ValueError("--token-norm norm but checkpoint has no final 'norm'")
+    def ck_get(name):
+        return getattr(ck, name, None) if ck is not None else None
 
-    vit = getattr(modeling_finetune, model_name)(
-        num_classes=1,                                          # 0 crashes in VisionTransformer.__init__
-        img_size=args.img_size,
-        all_frames=args.frames,
-        tubelet_size=arch["tubelet_size"],
-        use_mean_pooling=arch["has_fc_norm"],                   # False -> real 'norm', no fc_norm
-        use_learnable_pos_emb=arch["learnable_pos_emb"],
-        init_values=1.0 if arch["layer_scale"] else 0.0,        # actual gammas come from the ckpt
-        cos_attn=arch["cos_attn"],
-    )
-    vit.head = nn.Identity()                                    # unused: TokenEncoder stops before pooling
-    if vit.embed_dim != arch["embed_dim"] or len(vit.blocks) != arch["depth"]:
-        raise ValueError(f"{model_name} (D={vit.embed_dim}, depth={len(vit.blocks)}) does not match "
-                         f"checkpoint (D={arch['embed_dim']}, depth={arch['depth']})")
-    if vit.patch_embed.patch_size[0] != arch["patch_size"]:
-        raise ValueError(f"{model_name} patch {vit.patch_embed.patch_size} != ckpt patch {arch['patch_size']}")
+    # pretraining settings from the ckpt args; fall back to the weights if the ckpt has no args
+    pe = sd["encoder.patch_embed.proj.weight"]                  # [D, C, tubelet, p, p]
+    model_name = ck_get("model") if args.model == "auto" else args.model
+    model_name = model_name or _PRETRAIN_FACTORIES.get(pe.shape[0])
+    tubelet = ck_get("tubelet_size") or pe.shape[2]
+    decoder_depth = args.decoder_depth or ck_get("decoder_depth") or \
+        len({int(k.split(".")[2]) for k in sd if k.startswith("decoder.blocks.")})
+    if not model_name or not model_name.startswith("pretrain_"):
+        raise ValueError(f"need a pretrain_videomae_* model, got {model_name!r}")
+    if ck_get("num_frames") not in (None, args.frames):
+        print(f"[ckpt] WARNING pretrained with {ck_get('num_frames')} frames, probing with --frames {args.frames}")
+    if args.img_size != 224:
+        raise ValueError("pretrain_videomae_* factories are fixed at img_size 224")
 
-    missing, unexpected = vit.load_state_dict(sd, strict=False)
-    if missing:
-        raise RuntimeError(f"missing keys when loading encoder: {missing}")
-    if unexpected:
-        print(f"[ckpt] WARNING unexpected keys ignored: {unexpected}")
+    model = getattr(modeling_pretrain, model_name)(
+        all_frames=args.frames, tubelet_size=tubelet, decoder_depth=decoder_depth,
+        drop_path_rate=0.0, with_cp=False)
+    model.load_state_dict(sd, strict=True)                      # every encoder AND decoder key must match
+    print(f"[ckpt] built {model_name} (tubelet={tubelet}, decoder_depth={decoder_depth}), loaded strict=True")
 
-    enc = TokenEncoder(vit, token_norm).to(device).eval()
+    enc = PretrainEncoder(model.encoder).to(device).eval()
+    del model                                                   # drop decoder, encoder_to_decoder, mask_token
     enc.requires_grad_(False)
 
-    n_tokens = (args.frames // arch["tubelet_size"]) * (args.img_size // arch["patch_size"]) ** 2
-    info = dict(embed_dim=arch["embed_dim"], patch_size=arch["patch_size"],
-                tubelet_size=arch["tubelet_size"], depth=arch["depth"], model=model_name,
-                token_norm=token_norm, num_tokens=n_tokens, ckpt_epoch=ckpt_epoch)
+    e = enc.encoder
+    info = dict(embed_dim=e.embed_dim, patch_size=e.patch_embed.patch_size[0], tubelet_size=tubelet,
+                depth=len(e.blocks), model=model_name, num_tokens=e.patch_embed.num_patches,
+                ckpt_epoch=ckpt_epoch, decoder_depth=decoder_depth)
     return enc, info
 
 
@@ -525,6 +484,7 @@ def accuracy(logits, target, topk=(1, 5)):
     pred = logits.topk(maxk, dim=1).indices                      # [B, maxk]
     hit = pred.eq(target[:, None])                               # [B, maxk]
     return [int(hit[:, :min(k, maxk)].any(dim=1).sum()) for k in topk]
+
 
 
 def run_epoch(encoder, head, loader, optimizer, device, token_index, train, epoch=0, log_every=50,

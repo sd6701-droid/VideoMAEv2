@@ -1,0 +1,53 @@
+# VideoMAE V2 ViT-S self-supervised pre-training on Something-Something V2, 50 epochs, 2x L40S.
+# Submit:  sbatch scripts/pretrain/vit_s_ssv2_pt_50ep_2xl40s.sbatch
+# Or by hand on a 2-GPU node (from the repo root):
+#      python scripts/run_from_yaml.py scripts/pretrain/vit_s_ssv2_pt_50ep_2xl40s.yaml
+#
+# Keys under `args` map 1:1 to flags of run_mae_pretraining.py; extra CLI flags
+# after the yaml override it.
+
+launcher:
+  script: run_mae_pretraining.py
+  nproc_per_node: 2          # 2x L40S, one DDP process per GPU
+  nnodes: 1
+
+args:
+  # ---- data ----
+  data_path: /gpfs/scratch/sd6701/personal/salt/datasets/ssv2/pretrain_train.txt
+  data_root: ""              # list file already holds absolute paths
+  num_frames: 16
+  sampling_rate: 2
+  num_sample: 2              # 2 views per decoded clip
+  num_workers: 23            # PER GPU; the sbatch overrides it from --cpus-per-task
+  no_pin_mem: true           # pinned-memory cache grew without bound and OOM-killed the A100 runs
+
+  # ---- model / masking ----
+  model: pretrain_videomae_small_patch16_224
+  decoder_depth: 4
+  mask_type: tube
+  mask_ratio: 0.9
+  decoder_mask_type: run_cell
+  decoder_mask_ratio: 0.5
+
+  # ---- schedule: 50 epochs ----
+  epochs: 50
+  warmup_epochs: 5           # 10% of training
+  save_ckpt_freq: 1          # checkpoint-0.pth ... checkpoint-49.pth; auto_resume picks up the latest
+
+  # ---- optimisation ----
+  batch_size: 64             # per GPU (x2 views) -> total 128 clips; ~25 GB of the 48 GB per L40S
+  opt: adamw
+  opt_betas: [0.9, 0.95]
+  lr: 1.0e-3                 # base LR, scaled by total_batch/256 -> 5e-4 effective
+
+  # ---- output ----
+  output_dir: /gpfs/scratch/sd6701/personal/salt/work_dir/vit_s_ssv2_pt_50ep_2xl40s
+  log_dir: /gpfs/scratch/sd6701/personal/salt/work_dir/vit_s_ssv2_pt_50ep_2xl40s
+
+  # ---- Weights & Biases ----
+  wandb_project: videomaev2
+  wandb_entity: null         # null = your default wandb entity
+  wandb_run_name: vit_s_ssv2_pt_50ep_2xl40s
+  wandb_run_id: vit-s-ssv2-pt-50ep-2xl40s   # fixed id: every resubmit continues the same wandb run
+  wandb_tags: [ssv2, vit_s, pretrain, 2xl40s, 50ep, bs64]
+  wandb_mode: online         # offline if compute nodes have no internet (then `wandb sync` later)
