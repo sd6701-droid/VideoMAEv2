@@ -7,13 +7,13 @@
 # LR is auto-scaled by total batch size (lr * bs / 256) in run_mae_pretraining.py.
 # NOTE: the videomae-l40s env (PyTorch 2.x) also runs on A100 (sm_80).
 #SBATCH --job-name=vit_s_ssv2_pt_20ep_1xa100
-#SBATCH --partition=a100_short              # BigPurple A100 partition (check: sinfo -o "%P %l %G" | grep a100)
+#SBATCH --partition=radiology               # BigPurple A100 nodes: 160 CPUs, ~1TB RAM, 4x A100 80GB, 28-day limit
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:a100:1                   # <-- match the gres string sinfo shows
-#SBATCH --cpus-per-task=16           # 15 video-decoding workers for the one GPU
-#SBATCH --mem=64G
-#SBATCH --time=24:00:00              # ~12-16 h expected for 20 epochs on 1x A100; must fit the partition limit
+#SBATCH --cpus-per-task=40           # 1/4 of a node; data loading (video decode) is the bottleneck
+#SBATCH --mem=200G                  # each worker prefetches 2 batches: 39 x 2 x ~1.2GB at bs64
+#SBATCH --time=2-00:00:00            # 20 epochs; resubmit to resume if it runs out
 #SBATCH --output=%x-%j.out
 
 set -euo pipefail

@@ -42,7 +42,10 @@ def main():
         f"--nproc_per_node={launcher.get('nproc_per_node', 1)}",
         f"--nnodes={launcher.get('nnodes', 1)}",
     ]
-    if launcher.get('nnodes', 1) > 1:
+    if launcher.get('nnodes', 1) == 1:
+        # pick a free port so two runs on one node don't clash on 29500
+        cmd.append('--standalone')
+    else:
         cmd += [
             f"--node_rank={launcher.get('node_rank', 0)}",
             f"--master_addr={launcher['master_addr']}",
