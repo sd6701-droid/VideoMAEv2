@@ -423,6 +423,15 @@ def init_distributed_mode(args):
         os.environ['RANK'] = str(args.rank)
         os.environ['WORLD_SIZE'] = str(args.world_size)
         # ["RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "LOCAL_RANK"]
+    elif 'RANK' in os.environ and 'WORLD_SIZE' in os.environ \
+            and 'LOCAL_RANK' in os.environ:
+        # launched by torchrun: trust its per-process ranks. This must come
+        # before the SLURM branch: inside an sbatch job every torchrun child
+        # also sees SLURM_PROCID=0 / SLURM_NTASKS=1, which would make all of
+        # them rank 0 (-> "Address already in use" on the master port).
+        args.rank = int(os.environ["RANK"])
+        args.world_size = int(os.environ['WORLD_SIZE'])
+        args.gpu = int(os.environ['LOCAL_RANK'])
     elif 'SLURM_PROCID' in os.environ:
         args.rank = int(os.environ['SLURM_PROCID'])
         args.gpu = int(os.environ['SLURM_LOCALID'])
