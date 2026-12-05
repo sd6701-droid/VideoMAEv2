@@ -56,12 +56,13 @@ def tree_rss_gb():
         if not pid.isdigit():
             continue
         try:
-            stat = open(f'/proc/{pid}/stat').read().split()
-            if int(pid) == me or int(stat[3]) == me:
+            # comm field "(name)" may contain spaces/parens: parse after last ')'
+            ppid = int(open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[1])
+            if int(pid) == me or ppid == me:
                 for line in open(f'/proc/{pid}/status'):
                     if line.startswith('VmRSS:'):
                         total += int(line.split()[1])
-        except (FileNotFoundError, ProcessLookupError, IndexError):
+        except (FileNotFoundError, ProcessLookupError, IndexError, ValueError):
             continue
     return total / 2**20
 
