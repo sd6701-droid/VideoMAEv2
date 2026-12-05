@@ -19,6 +19,7 @@ args:
   sampling_rate: 2
   num_sample: 2              # 2 views per decoded clip
   num_workers: 23            # PER GPU; the sbatch overrides it from --cpus-per-task
+  #debug this issue if possible (because this issue would slow down the process)
   no_pin_mem: true           # pinned-memory cache grew without bound and OOM-killed the A100 runs
 
   # ---- model / masking ----
@@ -32,7 +33,7 @@ args:
   # ---- schedule: 50 epochs ----
   epochs: 50
   warmup_epochs: 5           # 10% of training
-  save_ckpt_freq: 1          # checkpoint-0.pth ... checkpoint-49.pth; auto_resume picks up the latest
+  save_ckpt_freq: 10          # checkpoint-0.pth ... checkpoint-49.pth; auto_resume picks up the latest
 
   # ---- optimisation ----
   batch_size: 64             # per GPU (x2 views) -> total 128 clips; ~25 GB of the 48 GB per L40S
