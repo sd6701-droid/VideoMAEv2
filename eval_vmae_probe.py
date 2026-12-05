@@ -297,6 +297,39 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
+def _resize(x, size):
+    """Bilinear resize of [T, C, H, W] to size=(h, w); antialiased when this torch supports it (>= 1.11).
+
+    Plain torch on purpose: older torchvision builds have no `antialias` argument.
+    """
+    try:
+        return F.interpolate(x, size=size, mode="bilinear", align_corners=False, antialias=True)
+    except TypeError:
+        return F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+
+
+def _random_resized_crop_params(H, W, scale, ratio):
+    """Same sampling as torchvision RandomResizedCrop.get_params. Returns (top, left, h, w)."""
+    import math
+    area = H * W
+    log_r = (math.log(ratio[0]), math.log(ratio[1]))
+    for _ in range(10):
+        target = area * random.uniform(*scale)
+        aspect = math.exp(random.uniform(*log_r))
+        w = int(round(math.sqrt(target * aspect)))
+        h = int(round(math.sqrt(target / aspect)))
+        if 0 < w <= W and 0 < h <= H:
+            return random.randint(0, H - h), random.randint(0, W - w), h, w
+    in_ratio = W / H                                             # fallback: central crop
+    if in_ratio < ratio[0]:
+        w, h = W, int(round(W / ratio[0]))
+    elif in_ratio > ratio[1]:
+        h, w = H, int(round(H * ratio[1]))
+    else:
+        w, h = W, H
+    return (H - h) // 2, (W - w) // 2, h, w
+
+
 class SSv2Dataset(torch.utils.data.Dataset):
     """Official SSv2 annotations: something-something-v2-{train,validation}.json + -labels.json.
 
@@ -341,15 +374,18 @@ class SSv2Dataset(torch.utils.data.Dataset):
         return np.clip(idx, 0, n - 1)                            # short videos: repeat last frame
 
     def _transform(self, x):                                     # x: [T, 3, H, W] float in [0, 1]
-        import torchvision.transforms as T
-        import torchvision.transforms.functional as TF
         s = self.img_size
         if self.train:                                           # same crop for every frame; no flip (SSv2)
-            i, j, h, w = T.RandomResizedCrop.get_params(x, scale=(0.3, 1.0), ratio=(0.75, 1.35))
-            x = TF.resized_crop(x, i, j, h, w, [s, s], antialias=True)
+            i, j, h, w = _random_resized_crop_params(x.shape[-2], x.shape[-1], (0.3, 1.0), (0.75, 1.35))
+            x = _resize(x[..., i:i + h, j:j + w], (s, s))
         else:
-            x = TF.resize(x, int(s * 256 / 224), antialias=True)  # short side 256 for 224
-            x = TF.center_crop(x, [s, s])
+            short = int(s * 256 / 224)                           # short side 256 for 224
+            H, W = x.shape[-2:]
+            x = _resize(x, (short, int(short * W / H)) if H <= W    # same rounding as torchvision
+                        else (int(short * H / W), short))
+            H, W = x.shape[-2:]
+            top, left = int(round((H - s) / 2.0)), int(round((W - s) / 2.0))
+            x = x[..., top:top + s, left:left + s]
         return (x - self.mean) / self.std
 
     def __getitem__(self, i):
@@ -438,7 +474,7 @@ def init_wandb(args, info, mode, ckpt_path, run_id=None):
         project=args.wandb_project, entity=args.wandb_entity, name=name,
         id=run_id, resume="allow" if run_id else None,
         tags=list(args.wandb_tags or []) + ["probe", mode, "ssv2"],
-        mode=args.wandb_mode, dir=args.out_dir, config=config, reinit=True)
+        mode=args.wandb_mode, dir=args.out_dir, config=config)
     run.define_metric("global_step")
     run.define_metric("epoch")
     run.define_metric("ckpt_epoch")
