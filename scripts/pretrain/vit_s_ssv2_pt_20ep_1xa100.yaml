@@ -1,0 +1,55 @@
+# VideoMAE V2 ViT-S self-supervised pre-training on Something-Something V2, 20 epochs, 1x A100.
+# Launch (from the repo root, on a GPU node):
+#      python scripts/run_from_yaml.py scripts/pretrain/vit_s_ssv2_pt_20ep_1xa100.yaml
+# Quick smoke test: extra flags after the yaml override it, e.g.
+#      python scripts/run_from_yaml.py scripts/pretrain/vit_s_ssv2_pt_20ep_1xa100.yaml \
+#        --data_path .../pretrain_smoke.txt --epochs 1 --warmup_epochs 0 \
+#        --output_dir .../work_dir/smoke_a100 --log_dir .../work_dir/smoke_a100 \
+#        --wandb_run_name smoke_a100 --wandb_tags ssv2 vit_s smoke
+#
+# Keys under `args` map 1:1 to flags of run_mae_pretraining.py.
+
+launcher:
+  script: run_mae_pretraining.py
+  nproc_per_node: 1          # GPUs on this machine
+  nnodes: 1
+
+args:
+  # ---- data ----
+  data_path: /gpfs/scratch/sd6701/personal/salt/datasets/ssv2/pretrain_train.txt
+  data_root: ""              # list file already holds absolute paths
+  num_frames: 16
+  sampling_rate: 2
+  num_sample: 2              # 2 views per decoded clip (same as the 10ep L40S run)
+  num_workers: 15            # sbatch gives 16 CPUs
+
+  # ---- model / masking ----
+  model: pretrain_videomae_small_patch16_224
+  decoder_depth: 4
+  mask_type: tube
+  mask_ratio: 0.9
+  decoder_mask_type: run_cell
+  decoder_mask_ratio: 0.5
+
+  # ---- schedule: 20 epochs ----
+  epochs: 20
+  warmup_epochs: 2           # 10% of training, same ratio as the 10ep run
+  save_ckpt_freq: 1          # checkpoint-0.pth ... checkpoint-19.pth; auto_resume picks up the latest
+
+  # ---- optimisation ----
+  batch_size: 32             # per GPU (x num_sample views); use 24 on a 40GB A100
+  opt: adamw
+  opt_betas: [0.9, 0.95]
+  lr: 1.0e-3                 # base LR, scaled by total_batch/256 in the script
+
+  # ---- output ----
+  output_dir: /gpfs/scratch/sd6701/personal/salt/work_dir/vit_s_ssv2_pt_20ep_1xa100
+  log_dir: /gpfs/scratch/sd6701/personal/salt/work_dir/vit_s_ssv2_pt_20ep_1xa100
+
+  # ---- Weights & Biases ----
+  wandb_project: videomaev2
+  wandb_entity: null         # null = your default wandb entity
+  wandb_run_name: vit_s_ssv2_pt_20ep_1xa100
+  wandb_run_id: null         # set to the old run id to continue the same wandb run after a resume
+  wandb_tags: [ssv2, vit_s, pretrain, 1xa100, 20ep]
+  wandb_mode: online         # offline if compute nodes have no internet (then `wandb sync` later)
