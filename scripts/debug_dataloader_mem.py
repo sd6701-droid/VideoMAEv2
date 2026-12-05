@@ -9,8 +9,17 @@ Usage (same flags as training; extras below):
         --num_workers 32 --max_batches 600 --report_every 25
 
 Takes the same arguments as run_mae_pretraining.py plus:
-    --max_batches   stop after this many batches (default 600)
+    --max_batches   stop after this many batches per epoch (default 600)
     --report_every  print memory every N batches (default 25)
+    --epochs_test   loop over the loader this many epochs (default 1); use a
+                    small --data_path list to cross many epoch boundaries fast
+    --fresh_workers persistent_workers=False (workers restart every epoch)
+
+Epoch-boundary test (do workers keep memory across epochs?):
+    head -n 3200 .../pretrain_train.txt > /tmp/ssv2_3200.txt
+    python scripts/debug_dataloader_mem.py --data_path /tmp/ssv2_3200.txt \
+        --batch_size 64 --num_workers 32 --epochs_test 8 --report_every 10 ...
+    ...then the same with --fresh_workers and compare the end-of-epoch rows.
 """
 import os
 import sys
@@ -72,9 +81,18 @@ def shm_gb():
     return (st.f_blocks - st.f_bfree) * st.f_frsize / 2**30
 
 
+def pop_flag(flag):
+    if flag in sys.argv:
+        sys.argv.remove(flag)
+        return True
+    return False
+
+
 def main():
     max_batches = pop_int('--max_batches', 600)
     report_every = pop_int('--report_every', 25)
+    epochs = pop_int('--epochs_test', 1)
+    fresh = pop_flag('--fresh_workers')
     args = rmp.get_args()
 
     # same derived fields main() sets (ViT-S/16, tubelet 2)
@@ -94,22 +112,31 @@ def main():
         pin_memory=args.pin_mem,
         drop_last=True,
         collate_fn=collate,
-        persistent_workers=True)
+        persistent_workers=not fresh)
 
     print(f'videos={len(dataset)} batch={args.batch_size} '
-          f'num_sample={args.num_sample} workers={args.num_workers}')
-    print(f"{'batch':>6} {'videos':>8} {'cgroup_GB':>10} {'rss_GB':>8} "
-          f"{'shm_GB':>7} {'clips/s':>8}")
+          f'num_sample={args.num_sample} workers={args.num_workers} '
+          f'persistent_workers={not fresh} epochs={epochs}')
+    print(f"{'epoch':>5} {'batch':>6} {'videos':>8} {'cgroup_GB':>10} "
+          f"{'rss_GB':>8} {'shm_GB':>7} {'clips/s':>8}")
     t0 = time.time()
-    for i, (images, _, _) in enumerate(loader, 1):
-        del images
-        if i % report_every == 0 or i == 1:
-            vids = i * args.batch_size
-            print(f'{i:6d} {vids:8d} {cgroup_gb():10.1f} {tree_rss_gb():8.1f} '
-                  f'{shm_gb():7.1f} {vids / (time.time() - t0):8.1f}',
-                  flush=True)
-        if i >= max_batches:
-            break
+    total = 0
+    for ep in range(epochs):
+        i = 0
+        for i, (images, _, _) in enumerate(loader, 1):
+            del images
+            total += args.batch_size
+            if i % report_every == 0 or i == 1:
+                print(f'{ep:5d} {i:6d} {total:8d} {cgroup_gb():10.1f} '
+                      f'{tree_rss_gb():8.1f} {shm_gb():7.1f} '
+                      f'{total / (time.time() - t0):8.1f}', flush=True)
+            if i >= max_batches:
+                break
+        # after the epoch: queue drained, workers idle (or exited if fresh)
+        time.sleep(5)
+        print(f'{ep:5d} {"END":>6} {total:8d} {cgroup_gb():10.1f} '
+              f'{tree_rss_gb():8.1f} {shm_gb():7.1f} {"":>8}  <- end of epoch',
+              flush=True)
 
 
 if __name__ == '__main__':

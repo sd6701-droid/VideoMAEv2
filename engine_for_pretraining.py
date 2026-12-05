@@ -29,7 +29,8 @@ def train_one_epoch(model: torch.nn.Module,
                     lr_scheduler=None,
                     start_steps=None,
                     lr_schedule_values=None,
-                    wd_schedule_values=None):
+                    wd_schedule_values=None,
+                    mem_log_freq: int = 20):
     model.train()
     metric_logger = utils.MetricLogger(delimiter="  ")
     metric_logger.add_meter(
@@ -160,7 +161,20 @@ def train_one_epoch(model: torch.nn.Module,
         metric_logger.update(weight_decay=weight_decay_value)
         metric_logger.update(grad_norm=grad_norm)
 
+        # host memory, once per print interval (cheap: reads /proc + cgroup)
+        mem = None
+        if mem_log_freq > 0 and step % mem_log_freq == 0:
+            mem = utils.host_mem_stats()
+            for k, v in mem.items():
+                if 'mem_' + k not in metric_logger.meters:
+                    metric_logger.add_meter(
+                        'mem_' + k,
+                        utils.SmoothedValue(window_size=1, fmt='{value:.1f}'))
+                metric_logger.update(**{'mem_' + k: v})
+
         if log_writer is not None:
+            if mem:
+                log_writer.update(head="mem", **mem)
             log_writer.update(loss=loss_value, head="loss")
             log_writer.update(loss_scale=loss_scale_value, head="opt")
             log_writer.update(lr=max_lr, head="opt")

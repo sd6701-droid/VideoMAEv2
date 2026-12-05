@@ -270,6 +270,88 @@ class TensorboardLogger(object):
         self.writer.flush()
 
 
+def _cgroup_mem_dir():
+    """Memory cgroup dir of this process (Slurm job/step), v1 or v2."""
+    try:
+        with open('/proc/self/cgroup') as f:
+            lines = f.read().splitlines()
+        for line in lines:
+            _, ctrl, path = line.split(':', 2)
+            if 'memory' in ctrl.split(','):
+                d = '/sys/fs/cgroup/memory' + path
+                if os.path.exists(d + '/memory.usage_in_bytes'):
+                    return d, 1
+        for line in lines:
+            if line.startswith('0::'):
+                d = '/sys/fs/cgroup' + line.split(':', 2)[2]
+                if os.path.exists(d + '/memory.current'):
+                    return d, 2
+    except Exception:
+        pass
+    return None, None
+
+
+_CG_DIR, _CG_VER = _cgroup_mem_dir()
+
+
+def host_mem_stats():
+    """Host-memory snapshot in GB, for tracking leaks / Slurm OOM kills.
+
+    cg_total : what the Slurm OOM killer compares against --mem
+    cg_anon  : process heap memory (a real leak shows up here)
+    cg_file  : page cache from reading videos (reclaimable, harmless)
+    cg_shmem : /dev/shm + shared tensors (DataLoader batches)
+    rss_main : RSS of the training process
+    rss_work : summed RSS of its DataLoader workers (over-counts shared pages)
+    """
+    gb = 2**30
+    out = {}
+    if _CG_DIR is not None:
+        try:
+            if _CG_VER == 1:
+                with open(_CG_DIR + '/memory.usage_in_bytes') as f:
+                    out['cg_total'] = int(f.read()) / gb
+                keys = {'total_rss': 'cg_anon', 'total_cache': 'cg_file',
+                        'total_shmem': 'cg_shmem'}
+            else:
+                with open(_CG_DIR + '/memory.current') as f:
+                    out['cg_total'] = int(f.read()) / gb
+                keys = {'anon': 'cg_anon', 'file': 'cg_file',
+                        'shmem': 'cg_shmem'}
+            with open(_CG_DIR + '/memory.stat') as f:
+                for line in f:
+                    k, v = line.split()
+                    if k in keys:
+                        out[keys[k]] = int(v) / gb
+        except Exception:
+            pass
+    me = os.getpid()
+    rss_main = rss_work = 0
+    pids = os.listdir('/proc') if os.path.isdir('/proc') else []
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open('/proc/%s/stat' % pid) as f:
+                ppid = int(f.read().rsplit(')', 1)[1].split()[1])
+            if int(pid) != me and ppid != me:
+                continue
+            with open('/proc/%s/status' % pid) as f:
+                for line in f:
+                    if line.startswith('VmRSS:'):
+                        kb = int(line.split()[1])
+                        if int(pid) == me:
+                            rss_main += kb
+                        else:
+                            rss_work += kb
+                        break
+        except (OSError, IndexError, ValueError):
+            continue
+    out['rss_main'] = rss_main / 2**20
+    out['rss_work'] = rss_work / 2**20
+    return out
+
+
 def seed_worker(worker_id):
     worker_seed = torch.initial_seed() % 2**32
     np.random.seed(worker_seed)
