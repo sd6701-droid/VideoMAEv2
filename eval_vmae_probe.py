@@ -18,10 +18,21 @@ Shared front half (both modes)
                                      (1568 for tubelet 2, patch 16, 224px). Optional --frame-indices.
 
 Linear probe (--mode linear)
-  5. ProbeHead                     : mean-pool over N -> Linear(D, num_classes)  (or attentive pooling).
-  6. run_epoch                     : CE loss on head only, Adam lr 1e-3, wd 0, no schedule.
+  5. heads                         : --head linear    : mean-pool over N -> Linear(D, num_classes),
+                                                        Adam lr 1e-3, wd 0, no schedule.
+                                     --head attentive : 1 nn.MultiheadAttention query -> Linear (same optimizer).
+                                     --head attentive_pooler : V-JEPA AttentiveClassifier (attentive_probe.py,
+                                                        exact port of p-salt src/models_v2/attentive_pooler.py):
+                                                        num_probe_blocks-1 self-attn Blocks + cross-attn query
+                                                        block + Linear; one head per (lr, wd) in
+                                                        --lr-sweep x --wd-sweep, each AdamW (no decay on
+                                                        biases/norms) + per-step warmup/cosine -> 0, all fed
+                                                        the same frozen tokens. Same protocol as
+                                                        vjepa_probe.py --probe-type attentive_pooler.
+  6. run_epoch                     : one frozen encoder pass per batch, CE loss on every head.
   7. run_linear_probe              : epochs x (train pass + val pass), log loss/top1/top5,
-                                     save best_head.pth on val top-1 improvement, last.pth every epoch (--resume).
+                                     reported head each epoch = best val top-1 over heads (V-JEPA multihead
+                                     protocol); best_head.pth on improvement, last.pth every epoch (--resume).
   8. report                        : best_val_top1.
 
 kNN probe (--mode knn)
@@ -39,6 +50,7 @@ VideoMAEv2-specific checks (step 2)
 """
 import argparse
 import json
+import math
 import os
 import random
 
@@ -105,7 +117,19 @@ def parse_args(argv=None):
     # --- linear probe ---
     ap.add_argument("--head", choices=["linear", "attentive", "attentive_pooler"], default="linear")
     ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--weight-decay", type=float, default=0.0)
+    ap.add_argument("--weight-decay", type=float, default=None,
+                    help="default: 0 for linear/attentive (Adam), 0.01 for attentive_pooler (AdamW), "
+                         "as in vjepa_probe.py")
+    ap.add_argument("--num-probe-blocks", type=int, default=4,
+                    help="attentive_pooler depth: (n-1) self-attn blocks + 1 cross-attn block (V-JEPA 2: 4)")
+    ap.add_argument("--pooler-num-heads", type=int, default=12, help="attentive_pooler attention heads")
+    ap.add_argument("--lr-sweep", type=float, nargs="+", default=None,
+                    help="attentive_pooler: one head per (lr, wd) in --lr-sweep x --wd-sweep, best on val "
+                         "is reported (V-JEPA multihead protocol). Default: just --lr.")
+    ap.add_argument("--wd-sweep", type=float, nargs="+", default=None,
+                    help="see --lr-sweep. Default: just --weight-decay.")
+    ap.add_argument("--warmup-epochs", type=float, default=0.0,
+                    help="attentive_pooler linear lr warmup, then cosine decay to 0 (per step)")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--resume", action="store_true", help="resume from <out-dir>/last.pth")
 
@@ -457,7 +481,7 @@ class ProbeHead(nn.Module):
 
     head='linear'           : mean pool over tokens
     head='attentive'        : learned query(ies) cross-attend to tokens, mean over queries
-    head='attentive_pooler' : TODO V-JEPA AttentivePooler-style
+    head='attentive_pooler' : not here -- attentive_probe.AttentiveClassifier, built in build_heads
     """
 
     def __init__(self, embed_dim, num_classes, head="linear", num_heads=4, num_queries=1):
@@ -492,53 +516,120 @@ def accuracy(logits, target, topk=(1, 5)):
 
 
 
-def run_epoch(encoder, head, loader, optimizer, device, token_index, train, epoch=0, log_every=50,
-              wb=None, wb_log_every=20):
-    """One pass. Encoder forward under no_grad (inside encode), head forward/backward if train.
+def run_epoch(encoder, heads, loader, optimizers, device, token_index, train, epoch=0, log_every=50,
+              wb=None, wb_log_every=20, schedulers=None, head_amp=False):
+    """One pass over `loader` for K parallel heads sharing each batch's frozen encoder pass.
 
-    If wb is given and train=True, logs step/{loss,top1,top5,lr} every wb_log_every iterations
-    against global_step = epoch * len(loader) + it.
-    Returns dict(loss, top1, top5): loss averaged per sample, top-k in %.
+    Encoder forward under no_grad (inside encode); every head forward (+ backward/step if train).
+    `schedulers` (optional, one per head) step once per training batch. head_amp runs the heads
+    under bf16 autocast (attentive_pooler: 3 self-attn blocks over all N tokens); the linear /
+    attentive heads stay fp32 exactly as before.
+    If wb is given and train=True, logs step/{loss,top1,top5,lr} of the currently best head every
+    wb_log_every iterations against global_step = epoch * len(loader) + it.
+    Returns a list of K dict(loss, top1, top5): loss averaged per sample, top-k in %.
     """
-    head.train(train)
+    for h in heads:
+        h.train(train)
+    K = len(heads)
     tag = "train" if train else "val"
-    tot_loss, tot_top1, tot_top5, n = 0.0, 0, 0, 0
+    tot_loss, tot_top1, tot_top5, n = [0.0] * K, [0] * K, [0] * K, 0
+    use_amp = head_amp and device.type == "cuda"
 
     for it, (clip, label) in enumerate(loader):
         clip = clip.to(device, non_blocking=True)
         label = label.to(device, non_blocking=True)
         tokens = encode(encoder, clip, token_index)              # [B, N, D] float32, frozen
-
-        with torch.set_grad_enabled(train):
-            logits = head(tokens)                                # [B, num_classes]
-            loss = F.cross_entropy(logits, label)
-        if train:
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-
         bs = label.size(0)
-        c1, c5 = accuracy(logits.detach(), label, (1, 5))
-        tot_loss += loss.item() * bs
-        tot_top1 += c1
-        tot_top5 += c5
         n += bs
+        batch = []
+        # Heads run one after another on the same frozen tokens; each backward frees its graph
+        # before the next head runs, so memory is bounded by one head.
+        for i, h in enumerate(heads):
+            with torch.set_grad_enabled(train), \
+                    torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                logits = h(tokens)                               # [B, num_classes]
+                loss = F.cross_entropy(logits.float(), label)
+            if train:
+                optimizers[i].zero_grad(set_to_none=True)
+                loss.backward()
+                optimizers[i].step()
+                if schedulers is not None:
+                    schedulers[i].step()
+            c1, c5 = accuracy(logits.detach().float(), label, (1, 5))
+            tot_loss[i] += loss.item() * bs
+            tot_top1[i] += c1
+            tot_top5[i] += c5
+            batch.append((loss.item(), c1, c5))
+
+        bi = max(range(K), key=lambda j: tot_top1[j])            # best head so far this pass
         if wb is not None and train and wb_log_every and it % wb_log_every == 0:
-            wb.log({"global_step": epoch * len(loader) + it, "step/loss": loss.item(),
-                    "step/top1": 100.0 * c1 / bs, "step/top5": 100.0 * c5 / bs,
-                    "step/lr": optimizer.param_groups[0]["lr"]})
+            wb.log({"global_step": epoch * len(loader) + it, "step/loss": batch[bi][0],
+                    "step/top1": 100.0 * batch[bi][1] / bs, "step/top5": 100.0 * batch[bi][2] / bs,
+                    "step/lr": optimizers[bi].param_groups[0]["lr"]})
         if log_every and it % log_every == 0:
-            print(f"[ep {epoch}] {tag} it {it}/{len(loader)} loss {tot_loss / n:.4f} "
-                  f"top1 {100 * tot_top1 / n:.2f} top5 {100 * tot_top5 / n:.2f}", flush=True)
+            which = f" [best of {K} heads: {bi}]" if K > 1 else ""
+            print(f"[ep {epoch}] {tag} it {it}/{len(loader)} loss {tot_loss[bi] / n:.4f} "
+                  f"top1 {100 * tot_top1[bi] / n:.2f} top5 {100 * tot_top5[bi] / n:.2f}{which}", flush=True)
 
     n = max(n, 1)
-    return dict(loss=tot_loss / n, top1=100.0 * tot_top1 / n, top5=100.0 * tot_top5 / n)
+    return [dict(loss=tot_loss[i] / n, top1=100.0 * tot_top1[i] / n, top5=100.0 * tot_top5[i] / n)
+            for i in range(K)]
 
 
-def save_checkpoint(path, head, optimizer, epoch, best_top1, best_epoch=None, wandb_run_id=None):
-    """Write head + optimizer + epoch + best; tmp file + rename so a crash never leaves a broken file."""
+def build_heads(args, info, device, steps_per_epoch):
+    """Returns (heads, optimizers, schedulers or None, hparams [(lr, wd)], head_amp).
+
+    linear / attentive: one ProbeHead + Adam(lr, wd), no schedule (unchanged protocol).
+    attentive_pooler  : one V-JEPA AttentiveClassifier per (lr, wd) pair, each with AdamW (decay on
+                        matrices only) and a per-step linear-warmup + cosine-to-0 schedule; identical
+                        to vjepa_probe.py --probe-type attentive_pooler.
+    """
+    D = info["embed_dim"]
+    if args.head != "attentive_pooler":
+        wd = 0.0 if args.weight_decay is None else args.weight_decay
+        head = ProbeHead(D, args.num_classes, args.head).to(device)
+        return [head], [torch.optim.Adam(head.parameters(), lr=args.lr, weight_decay=wd)], None, \
+            [(args.lr, wd)], False
+
+    from attentive_probe import AttentiveClassifier
+    if D % args.pooler_num_heads != 0:
+        raise ValueError(f"--pooler-num-heads {args.pooler_num_heads} must divide embed_dim {D}")
+    wd0 = 0.01 if args.weight_decay is None else args.weight_decay
+    hparams = [(lr, wd) for lr in (args.lr_sweep or [args.lr]) for wd in (args.wd_sweep or [wd0])]
+    heads, optimizers = [], []
+    for lr, wd in hparams:
+        h = AttentiveClassifier(embed_dim=D, num_heads=args.pooler_num_heads, depth=args.num_probe_blocks,
+                                num_classes=args.num_classes,
+                                use_activation_checkpointing=args.num_probe_blocks > 1).to(device)
+        decay = [p for p in h.parameters() if p.ndim > 1]
+        no_decay = [p for p in h.parameters() if p.ndim <= 1]   # biases, norms
+        optimizers.append(torch.optim.AdamW([{"params": decay, "weight_decay": wd},
+                                             {"params": no_decay, "weight_decay": 0.0}], lr=lr))
+        heads.append(h)
+
+    total_steps = max(1, args.epochs * steps_per_epoch)
+    warmup_steps = int(args.warmup_epochs * steps_per_epoch)
+
+    def lr_lambda(step):
+        if step < warmup_steps:
+            return (step + 1) / warmup_steps
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        return 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+    schedulers = [torch.optim.lr_scheduler.LambdaLR(o, lr_lambda) for o in optimizers]
+    n_params = sum(p.numel() for p in heads[0].parameters())
+    print(f"probe attentive_pooler: {len(heads)} head(s) x {n_params / 1e6:.2f}M params, "
+          f"blocks={args.num_probe_blocks} heads={args.pooler_num_heads} (lr, wd)={hparams} "
+          f"warmup_epochs={args.warmup_epochs} cosine->0", flush=True)
+    return heads, optimizers, schedulers, hparams, True
+
+
+def save_checkpoint(path, heads, optimizers, schedulers, epoch, best_top1, best_epoch=None, wandb_run_id=None):
+    """Write heads + optimizers + schedulers + epoch + best; tmp file + rename so a crash never
+    leaves a broken file."""
     tmp = path + ".tmp"
-    torch.save(dict(head=head.state_dict(), optimizer=optimizer.state_dict(),
+    torch.save(dict(heads=[h.state_dict() for h in heads], optimizers=[o.state_dict() for o in optimizers],
+                    schedulers=None if schedulers is None else [s.state_dict() for s in schedulers],
                     epoch=epoch, best_top1=best_top1, best_epoch=best_epoch,
                     wandb_run_id=wandb_run_id), tmp)
     os.replace(tmp, path)
@@ -556,8 +647,7 @@ def run_linear_probe(args, encoder, info, device):
     val_loader = build_loader(args, "val", False)
     token_index = build_token_index(args.frame_indices, info, args.img_size, args.frames)
 
-    head = ProbeHead(info["embed_dim"], args.num_classes, args.head).to(device)
-    optimizer = torch.optim.Adam(head.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    heads, optimizers, schedulers, hparams, head_amp = build_heads(args, info, device, len(train_loader))
 
     last_path = os.path.join(args.out_dir, "last.pth")
     best_path = os.path.join(args.out_dir, "best_head.pth")
@@ -566,36 +656,61 @@ def run_linear_probe(args, encoder, info, device):
     start_epoch, best, best_epoch, run_id = 0, 0.0, None, None
     if args.resume and os.path.isfile(last_path):
         ck = torch.load(last_path, map_location="cpu")
-        head.load_state_dict(ck["head"])
-        optimizer.load_state_dict(ck["optimizer"])
+        if "heads" in ck:
+            if len(ck["heads"]) != len(heads):
+                raise SystemExit(f"--resume: {last_path} has {len(ck['heads'])} heads, this run builds "
+                                 f"{len(heads)} (changed --lr-sweep/--wd-sweep?)")
+            for h, sd in zip(heads, ck["heads"]):
+                h.load_state_dict(sd)
+            for o, sd in zip(optimizers, ck["optimizers"]):
+                o.load_state_dict(sd)
+            if schedulers is not None and ck.get("schedulers"):
+                for s, sd in zip(schedulers, ck["schedulers"]):
+                    s.load_state_dict(sd)
+        else:                                                     # last.pth from the single-head version
+            heads[0].load_state_dict(ck["head"])
+            optimizers[0].load_state_dict(ck["optimizer"])
         start_epoch, best = ck["epoch"] + 1, ck["best_top1"]
         best_epoch, run_id = ck.get("best_epoch"), ck.get("wandb_run_id")
         print(f"resumed from {last_path}: finished epoch {ck['epoch']}, best {best:.2f}")
 
-    wb = init_wandb(args, info, "linear", args.checkpoint, run_id=run_id)
+    wb = init_wandb(args, info, "linear" if args.head == "linear" else args.head, args.checkpoint, run_id=run_id)
     if wb is not None:
         wb.summary["n_train"], wb.summary["n_val"] = len(train_loader.dataset), len(val_loader.dataset)
 
+    K = len(heads)
     for epoch in range(start_epoch, args.epochs):
-        tr = run_epoch(encoder, head, train_loader, optimizer, device, token_index, True, epoch,
-                       wb=wb, wb_log_every=args.wandb_log_every)
-        va = run_epoch(encoder, head, val_loader, None, device, token_index, False, epoch)
+        tr_all = run_epoch(encoder, heads, train_loader, optimizers, device, token_index, True, epoch,
+                           wb=wb, wb_log_every=args.wandb_log_every, schedulers=schedulers, head_amp=head_amp)
+        va_all = run_epoch(encoder, heads, val_loader, None, device, token_index, False, epoch,
+                           head_amp=head_amp)
 
+        # Reported head = best val top-1 this epoch (V-JEPA multihead protocol).
+        bi = max(range(K), key=lambda j: va_all[j]["top1"])
+        tr, va = tr_all[bi], va_all[bi]
         if va["top1"] > best:
             best, best_epoch = va["top1"], epoch
-            torch.save(head.state_dict(), best_path)
-        save_checkpoint(last_path, head, optimizer, epoch, best, best_epoch,
+            torch.save(heads[bi].state_dict(), best_path)
+        save_checkpoint(last_path, heads, optimizers, schedulers, epoch, best, best_epoch,
                         wandb_run_id=wb.id if wb is not None else None)
 
         rec = dict(epoch=epoch,
                    **{f"train_{k}": v for k, v in tr.items()},
                    **{f"val_{k}": v for k, v in va.items()},
                    best_val_top1=best)
+        if K > 1:
+            rec.update(best_head=bi, best_head_lr=hparams[bi][0], best_head_wd=hparams[bi][1],
+                       val_top1_mean_heads=sum(v["top1"] for v in va_all) / K,
+                       val_top1_per_head={f"lr{lr:g}_wd{wd:g}": va_all[i]["top1"]
+                                          for i, (lr, wd) in enumerate(hparams)})
         print(json.dumps(rec), flush=True)
         with open(log_path, "a") as f:
             f.write(json.dumps(rec) + "\n")
         if wb is not None:
-            wb.log({"epoch": epoch, **{f"epoch/{k}": v for k, v in rec.items() if k != "epoch"}})
+            flat = {k: v for k, v in rec.items() if k not in ("epoch", "val_top1_per_head")}
+            if K > 1:
+                flat.update({f"heads/val_top1_{k}": v for k, v in rec["val_top1_per_head"].items()})
+            wb.log({"epoch": epoch, **{f"epoch/{k}": v for k, v in flat.items()}})
             wb.summary["best_val_top1"], wb.summary["best_epoch"] = best, best_epoch
 
     if wb is not None:
