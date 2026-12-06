@@ -1,8 +1,8 @@
 #!/bin/bash
 # Linear (or kNN) probe of a vit_s_ssv2_pt_50ep_2xl40s checkpoint on SSv2, 1x A100.
-# Submit from the repo root, choosing the checkpoint epoch (9, 19, 29, 39, 49):
-#     sbatch --export=ALL,EP=9 scripts/probe/vit_s_ssv2_pt_50ep_2xl40s_probe.sbatch
-#     sbatch --export=ALL,EP=9,MODE=knn scripts/probe/vit_s_ssv2_pt_50ep_2xl40s_probe.sbatch
+# Submit from the repo root, probing the final checkpoint (checkpoint-49.pth):
+#     sbatch --export=ALL,EP=49 scripts/probe/vit_s_ssv2_pt_50ep_2xl40s_probe.sbatch
+#     sbatch --export=ALL,EP=49,MODE=knn scripts/probe/vit_s_ssv2_pt_50ep_2xl40s_probe.sbatch
 # Re-submitting the same EP/MODE resumes the linear probe from <out-dir>/last.pth.
 #SBATCH --job-name=probe_vmae_50ep
 #SBATCH --partition=a100_short
@@ -16,7 +16,7 @@
 
 set -uo pipefail
 
-EP=${EP:-9}
+EP=${EP:-49}                 # final checkpoint of the 50-epoch run
 MODE=${MODE:-linear}
 
 eval "$(conda shell.bash hook)"
