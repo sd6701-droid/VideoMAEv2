@@ -10,7 +10,7 @@
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:a100:1
 #SBATCH --cpus-per-task=32           # video decoding is the bottleneck
-#SBATCH --mem=128G
+#SBATCH --mem=200G                   # 128G was OOM-killed (30 workers x 2 x 1.2 GB batches + pinned cache)
 #SBATCH --time=1-00:00:00            # must fit the partition limit (sinfo -p a100_short -o "%P %l")
 #SBATCH --output=%x-%j.out
 
@@ -47,6 +47,7 @@ python eval_vmae_probe.py --mode "$MODE" $RESUME \
   --val-manifest $SSV2/labels/validation.json \
   --labels-file $SSV2/labels/labels.json \
   --epochs 10 --batch-size 128 --lr 1e-3 --num-workers "$NW" \
+  --prefetch-factor 1 --no-pin-mem \
   --out-dir "$PD" \
   --wandb-run-name "${MODE}_vit_s_ssv2_pt_50ep_2xl40s_ep${EP}" \
   --wandb-tags ssv2 vit_s probe "$MODE" 50ep 2xl40s \

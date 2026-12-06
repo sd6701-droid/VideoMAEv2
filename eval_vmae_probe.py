@@ -97,6 +97,10 @@ def parse_args(argv=None):
     ap.add_argument("--img-size", type=int, default=224)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--num-workers", type=int, default=8)
+    ap.add_argument("--prefetch-factor", type=int, default=2,
+                    help="batches each worker keeps ready; a 128-clip float32 batch is ~1.2 GB")
+    ap.add_argument("--no-pin-mem", dest="pin_mem", action="store_false",
+                    help="disable pinned host memory (its cache grows and never shrinks)")
 
     # --- linear probe ---
     ap.add_argument("--head", choices=["linear", "attentive", "attentive_pooler"], default="linear")
@@ -370,10 +374,11 @@ def build_loader(args, split, train_transform):
     ds = SSv2Dataset(args.data_root, ann, args.labels_file, args.frames, args.frame_step,
                      args.img_size, train=train_transform, ext=args.video_ext)
     print(f"[data] {split}: {len(ds)} videos ({'train' if train_transform else 'val'} transform)")
+    extra = {"prefetch_factor": args.prefetch_factor} if args.num_workers > 0 else {}  # torch 1.x rejects it at 0 workers
     return torch.utils.data.DataLoader(
         ds, batch_size=args.batch_size, shuffle=train_transform, drop_last=False,
-        num_workers=args.num_workers, pin_memory=True,
-        persistent_workers=args.num_workers > 0)
+        num_workers=args.num_workers, pin_memory=args.pin_mem,
+        persistent_workers=args.num_workers > 0, **extra)
 
 
 # ----------------------------------------------------------------------------------------------
