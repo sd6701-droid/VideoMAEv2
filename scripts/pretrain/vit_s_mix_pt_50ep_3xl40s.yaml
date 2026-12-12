@@ -1,0 +1,58 @@
+# VideoMAE V2 ViT-S self-supervised pre-training on the SSv2 + K400 + Diving48 datamix
+# (same videos as p-salt teacher_mix_ssv2_k400_diving48_*), 50 epochs, 3x L40S.
+# Submit:  sbatch scripts/pretrain/vit_s_mix_pt_50ep_3xl40s.sbatch
+#
+# Identical to vit_s_ssv2_pt_50ep_2xl40s.yaml except: data list (mix), 3 GPUs,
+# batch 32/GPU, checkpoint every 5 epochs, run identity.
+#
+# Data: 168,913 SSv2 + 241,232 K400 + 15,027 Diving48 = 425,172 videos (40/57/3.5%).
+# Frame stride per video from the list's 4th column: SSv2 2 (12 fps, ~2.7 s span),
+# K400/Diving48 4 (~30 fps, ~2.1 s span) -- VideoMAE V2 hybrid convention.
+# Batch: 32/GPU x 3 = 96 clips/step (x2 views) -> 4,428 steps/epoch, 221,400 total.
+# LR: 1e-3 * 96/256 = 3.75e-4 effective.
+
+launcher:
+  script: run_mae_pretraining.py
+  nproc_per_node: 3          # 3x L40S, one DDP process per GPU
+  nnodes: 1
+
+args:
+  # ---- data ----
+  data_path: /gpfs/scratch/sd6701/personal/salt/datasets/mix_ssv2_k400_diving48/pretrain_train.txt
+  data_root: ""              # list holds absolute paths
+  num_frames: 16
+  sampling_rate: 2           # fallback only; every list line carries its own stride
+  num_sample: 2              # 2 views per decoded clip
+  num_workers: 15            # PER GPU; the sbatch overrides it from --cpus-per-task
+  no_pin_mem: true           # pinned-memory cache grew without bound and OOM-killed the A100 runs
+
+  # ---- model / masking ----
+  model: pretrain_videomae_small_patch16_224
+  decoder_depth: 4
+  mask_type: tube
+  mask_ratio: 0.9
+  decoder_mask_type: run_cell
+  decoder_mask_ratio: 0.5
+
+  # ---- schedule: 50 epochs ----
+  epochs: 50
+  warmup_epochs: 5           # 10% of training
+  save_ckpt_freq: 5          # checkpoint-4.pth ... checkpoint-49.pth; auto_resume picks up the latest
+
+  # ---- optimisation ----
+  batch_size: 32             # per GPU (x2 views) -> total 96 clips
+  opt: adamw
+  opt_betas: [0.9, 0.95]
+  lr: 1.0e-3                 # base LR, scaled by total_batch/256 -> 3.75e-4 effective
+
+  # ---- output ----
+  output_dir: /gpfs/scratch/sd6701/personal/salt/work_dir/vit_s_mix_pt_50ep_3xl40s
+  log_dir: /gpfs/scratch/sd6701/personal/salt/work_dir/vit_s_mix_pt_50ep_3xl40s
+
+  # ---- Weights & Biases ----
+  wandb_project: videomaev2
+  wandb_entity: null
+  wandb_run_name: vit_s_mix_pt_50ep_3xl40s
+  wandb_run_id: vit-s-mix-pt-50ep-3xl40s   # fixed id: every resubmit continues the same wandb run
+  wandb_tags: [mix, ssv2, k400, diving48, vit_s, pretrain, 3xl40s, 50ep, bs32]
+  wandb_mode: online

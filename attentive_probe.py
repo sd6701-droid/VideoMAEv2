@@ -32,6 +32,19 @@ def _sdpa(q, k, v):
     return attn.softmax(dim=-1).to(v.dtype) @ v
 
 
+def _with_autocast(fn, device_type):
+    """Wrap fn so it always runs under the autocast state (enabled, dtype) active right now."""
+    if device_type == "cuda":
+        enabled, dtype = torch.is_autocast_enabled(), torch.get_autocast_gpu_dtype()
+    else:
+        enabled, dtype = torch.is_autocast_cpu_enabled(), torch.get_autocast_cpu_dtype()
+
+    def run(*args):
+        with torch.autocast(device_type=device_type, dtype=dtype, enabled=enabled):
+            return fn(*args)
+    return run
+
+
 def _trunc_normal_(t, std=0.02):
     # Same as src.utils.tensors.trunc_normal_(t, std=std): N(0, std) truncated to [-2, 2].
     return nn.init.trunc_normal_(t, mean=0.0, std=std, a=-2.0, b=2.0)
@@ -152,7 +165,11 @@ class AttentivePooler(nn.Module):
                 if self.use_activation_checkpointing and torch.is_grad_enabled():
                     # recompute in backward instead of storing each block's
                     # [B, N, 4D] MLP activations (N = 1568-3136 tokens)
-                    x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+                    # torch 1.x non-reentrant checkpoint recomputes under cuda autocast with its
+                    # DEFAULT dtype (fp16), not the forward's bf16 -> "expected BFloat16 but found
+                    # Half" in backward. Re-enter the forward's autocast state inside the block.
+                    x = torch.utils.checkpoint.checkpoint(_with_autocast(blk, x.device.type), x,
+                                                          use_reentrant=False)
                 else:
                     x = blk(x)
         q = self.query_tokens.repeat(len(x), 1, 1)

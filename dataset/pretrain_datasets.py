@@ -189,9 +189,13 @@ class HybridVideoMAE(torch.utils.data.Dataset):
 
     def __getitem__(self, index):
         try:
-            video_name, start_idx, total_frame = self.clips[index]
+            video_name, start_idx, total_frame, step = self.clips[index]
             self.skip_length = self.orig_skip_length
             self.new_step = self.orig_new_step
+            if step is not None:
+                # per-video frame stride from the list's optional 4th column (mixed-fps lists)
+                self.new_step = step
+                self.skip_length = self.new_length * step
             
             if total_frame < 0:
                 decord_vr = self.video_loader(video_name)
@@ -283,7 +287,10 @@ class HybridVideoMAE(torch.utils.data.Dataset):
                 clip_path = os.path.join(root, line_info[0])
                 start_idx = int(line_info[1])
                 total_frame = int(line_info[2])
-                item = (clip_path, start_idx, total_frame)
+                # optional 4th column: frame stride for this video (overrides --sampling_rate),
+                # written by scripts/data/build_mix_pretrain_list.py for mixed-fps datasets
+                step = int(line_info[3]) if len(line_info) > 3 and line_info[3].strip() else None
+                item = (clip_path, start_idx, total_frame, step)
                 clips.append(item)
         return clips
 
