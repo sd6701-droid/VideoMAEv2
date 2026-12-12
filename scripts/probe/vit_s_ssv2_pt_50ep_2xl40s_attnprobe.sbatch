@@ -54,7 +54,7 @@ python eval_vmae_probe.py --mode linear --head attentive_pooler $RESUME \
   --labels-file $SSV2/labels/labels.json \
   --num-probe-blocks 4 --pooler-num-heads 12 \
   --lr-sweep 1e-3 3e-4 1e-4 --wd-sweep 0.01 0.1 --warmup-epochs 0 \
-  --epochs 10 --batch-size 128 --num-workers "$NW" \
+  --epochs 10 --batch-size 128 --head-micro-batch 32 --num-workers "$NW" \
   --prefetch-factor 1 --no-pin-mem \
   --out-dir "$PD" \
   --wandb-run-name "attnpool_vit_s_ssv2_pt_50ep_2xl40s_ep${EP}" \

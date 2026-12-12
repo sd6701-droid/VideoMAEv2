@@ -130,6 +130,10 @@ def parse_args(argv=None):
                     help="see --lr-sweep. Default: just --weight-decay.")
     ap.add_argument("--warmup-epochs", type=float, default=0.0,
                     help="attentive_pooler linear lr warmup, then cosine decay to 0 (per step)")
+    ap.add_argument("--head-micro-batch", type=int, default=0,
+                    help="run probe heads in chunks of this many clips with gradient accumulation "
+                         "(same update as the full batch); 0 = whole batch. Bounds attention memory "
+                         "on torch < 2.0, which has no fused attention")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--resume", action="store_true", help="resume from <out-dir>/last.pth")
 
@@ -517,7 +521,7 @@ def accuracy(logits, target, topk=(1, 5)):
 
 
 def run_epoch(encoder, heads, loader, optimizers, device, token_index, train, epoch=0, log_every=50,
-              wb=None, wb_log_every=20, schedulers=None, head_amp=False):
+              wb=None, wb_log_every=20, schedulers=None, head_amp=False, micro_batch=0):
     """One pass over `loader` for K parallel heads sharing each batch's frozen encoder pass.
 
     Encoder forward under no_grad (inside encode); every head forward (+ backward/step if train).
@@ -544,22 +548,32 @@ def run_epoch(encoder, heads, loader, optimizers, device, token_index, train, ep
         batch = []
         # Heads run one after another on the same frozen tokens; each backward frees its graph
         # before the next head runs, so memory is bounded by one head.
+        # micro_batch > 0: head forward/backward in chunks with gradient accumulation (same gradient
+        # as the full batch, mean CE), to bound memory when attention is not fused (torch < 2).
+        mb = micro_batch if micro_batch and micro_batch < bs else bs
         for i, h in enumerate(heads):
-            with torch.set_grad_enabled(train), \
-                    torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
-                logits = h(tokens)                               # [B, num_classes]
-                loss = F.cross_entropy(logits.float(), label)
             if train:
                 optimizers[i].zero_grad(set_to_none=True)
-                loss.backward()
+            loss_sum, c1, c5 = 0.0, 0, 0
+            for s in range(0, bs, mb):
+                tk, lb = tokens[s:s + mb], label[s:s + mb]
+                with torch.set_grad_enabled(train), \
+                        torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                    logits = h(tk)                               # [mb, num_classes]
+                    loss = F.cross_entropy(logits.float(), lb, reduction="sum")
+                if train:
+                    (loss / bs).backward()
+                loss_sum += loss.item()
+                a1, a5 = accuracy(logits.detach().float(), lb, (1, 5))
+                c1, c5 = c1 + a1, c5 + a5
+            if train:
                 optimizers[i].step()
                 if schedulers is not None:
                     schedulers[i].step()
-            c1, c5 = accuracy(logits.detach().float(), label, (1, 5))
-            tot_loss[i] += loss.item() * bs
+            tot_loss[i] += loss_sum
             tot_top1[i] += c1
             tot_top5[i] += c5
-            batch.append((loss.item(), c1, c5))
+            batch.append((loss_sum / bs, c1, c5))
 
         bi = max(range(K), key=lambda j: tot_top1[j])            # best head so far this pass
         if wb is not None and train and wb_log_every and it % wb_log_every == 0:
@@ -681,9 +695,10 @@ def run_linear_probe(args, encoder, info, device):
     K = len(heads)
     for epoch in range(start_epoch, args.epochs):
         tr_all = run_epoch(encoder, heads, train_loader, optimizers, device, token_index, True, epoch,
-                           wb=wb, wb_log_every=args.wandb_log_every, schedulers=schedulers, head_amp=head_amp)
+                           wb=wb, wb_log_every=args.wandb_log_every, schedulers=schedulers, head_amp=head_amp,
+                           micro_batch=args.head_micro_batch)
         va_all = run_epoch(encoder, heads, val_loader, None, device, token_index, False, epoch,
-                           head_amp=head_amp)
+                           head_amp=head_amp, micro_batch=args.head_micro_batch)
 
         # Reported head = best val top-1 this epoch (V-JEPA multihead protocol).
         bi = max(range(K), key=lambda j: va_all[j]["top1"])

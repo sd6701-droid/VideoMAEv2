@@ -22,6 +22,16 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 
 
+def _sdpa(q, k, v):
+    """softmax(q k^T / sqrt(d)) v. Fused kernel on torch >= 2.0; explicit fallback for older torch
+    (cluster env is 1.x), which materialises the [B, heads, n, N] attention matrix -- use
+    eval_vmae_probe.py --head-micro-batch to bound its memory."""
+    if hasattr(F, "scaled_dot_product_attention"):
+        return F.scaled_dot_product_attention(q, k, v)
+    attn = (q * q.size(-1) ** -0.5) @ k.transpose(-2, -1)
+    return attn.softmax(dim=-1).to(v.dtype) @ v
+
+
 def _trunc_normal_(t, std=0.02):
     # Same as src.utils.tensors.trunc_normal_(t, std=std): N(0, std) truncated to [-2, 2].
     return nn.init.trunc_normal_(t, mean=0.0, std=std, a=-2.0, b=2.0)
@@ -51,7 +61,7 @@ class Attention(nn.Module):
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]                         # [B, heads, N, d]
-        x = F.scaled_dot_product_attention(q, k, v)               # scale = d**-0.5
+        x = _sdpa(q, k, v)                                      # scale = d**-0.5
         return self.proj(x.transpose(1, 2).reshape(B, N, C))
 
 
@@ -80,7 +90,7 @@ class CrossAttention(nn.Module):
         q = self.q(q).reshape(B, n, self.num_heads, C // self.num_heads).permute(0, 2, 1, 3)
         B, N, C = x.shape
         kv = self.kv(x).reshape(B, N, 2, self.num_heads, C // self.num_heads).permute(2, 0, 3, 1, 4)
-        q = F.scaled_dot_product_attention(q, kv[0], kv[1])
+        q = _sdpa(q, kv[0], kv[1])
         return q.transpose(1, 2).reshape(B, n, C)
 
 
