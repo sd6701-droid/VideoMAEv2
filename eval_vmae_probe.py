@@ -6,13 +6,12 @@ PLAN
 ====
 Shared front half (both modes)
   1. parse_args / load_yaml_config : yaml keys = CLI flags with '-' -> '_', CLI overrides yaml.
-  2. /gpfs/scratch/sd6701/personal/salt/datasets/ssv2/pretrain_train.txt
-
-                 : rebuild the pretraining model (models/modeling_pretrain, e.g.
+  2. build_encoder                 : rebuild the pretraining model (models/modeling_pretrain, e.g.
                                      pretrain_videomae_small_patch16_224), load the ckpt strictly, keep only
                                      .encoder (decoder dropped); forward_features with no mask -> [B, N, D],
                                      freeze (eval + requires_grad=False). Returns (encoder, info).
-  3. build_loader                  : SSv2 train/val, 16 frames, frame_step 2, 224px, ImageNet mean/std.
+  3. build_loader                  : SSv2 (.json) or K400 / Diving48 (.csv) train/val, 16 frames, frame_step 2,
+                                     224px; uint8 clips, ImageNet mean/std applied on the GPU in encode.
                                      train: RandomResizedCrop scale (0.3,1.0), ratio (0.75,1.35), NO hflip.
                                      val  : deterministic resize + center crop.
                                      Yields (clip [B,3,T,H,W], label [B]).
@@ -100,10 +99,12 @@ def parse_args(argv=None):
                     help="keep only tokens of these frames (default: all)")
 
     # --- data ---
-    ap.add_argument("--data-root", type=str, default=None, help="SSv2 video dir (<id>.webm)")
+    ap.add_argument("--data-root", type=str, default=None,
+                    help="SSv2 video dir (<id>.webm); for .csv manifests only used to resolve relative paths")
     ap.add_argument("--video-ext", type=str, default="webm")
-    ap.add_argument("--train-manifest", type=str, default=None, help="SSv2 train.json")
-    ap.add_argument("--val-manifest", type=str, default=None, help="SSv2 validation.json")
+    ap.add_argument("--train-manifest", type=str, default=None,
+                    help="SSv2 train.json, or a '<path> <label>' .csv (K400, Diving48)")
+    ap.add_argument("--val-manifest", type=str, default=None, help="SSv2 validation.json or .csv")
     ap.add_argument("--labels-file", type=str, default=None, help="SSv2 labels.json")
     ap.add_argument("--num-classes", type=int, default=174)
     ap.add_argument("--frames", type=int, default=16)
@@ -323,36 +324,63 @@ def _random_resized_crop_params(H, W, scale, ratio):
     return (H - h) // 2, (W - w) // 2, h, w
 
 
-class SSv2Dataset(torch.utils.data.Dataset):
-    """Official SSv2 annotations: something-something-v2-{train,validation}.json + -labels.json.
+def read_csv_manifest(path, video_dir=None):
+    """'<video path> <label>' per line, space-delimited, no header (K400 / Diving48; same format
+    and parsing as p-salt VideoDataset's .csv branch). Relative paths are joined to video_dir."""
+    samples = []
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            p, _, lab = line.rpartition(" ")
+            if not p:
+                raise ValueError(f"{path}:{n}: expected '<path> <label>', got {line!r}")
+            if not os.path.isabs(p) and video_dir:
+                p = os.path.join(video_dir, p)
+            samples.append((p, int(lab)))
+    return samples
 
-    Each annotation: {"id": "78687", "template": "Holding [something] next to [something]", ...};
-    labels.json maps the template without brackets -> class index (as a string).
-    Video file: <video_dir>/<id>.<ext>. One clip per video: `frames` frames, stride `frame_step`.
+
+class SSv2Dataset(torch.utils.data.Dataset):
+    """Probe dataset: one clip per video, `frames` frames at stride `frame_step`.
+
+    ann_file *.json : official SSv2 annotations ({"id": "78687", "template": "Holding [something]
+                      ...", ...}); labels.json maps the template without brackets -> class index;
+                      video file <video_dir>/<id>.<ext>.
+    ann_file *.csv  : '<video path> <label>' lines (K400, Diving48); labels_file not used.
+    Videos that fail to decode are replaced by another random video (warned), as p-salt's
+    skip_decode_errors does; K400 has a few corrupt / 0-byte files.
     """
 
     def __init__(self, video_dir, ann_file, labels_file, frames=16, frame_step=2, img_size=224,
-                 train=False, ext="webm"):
-        with open(labels_file) as f:
-            label_map = {k: int(v) for k, v in json.load(f).items()}
-        with open(ann_file) as f:
-            ann = json.load(f)
-        self.samples = []
-        for a in ann:
-            tmpl = a["template"].replace("[", "").replace("]", "")
-            self.samples.append((os.path.join(video_dir, f"{a['id']}.{ext}"), label_map[tmpl]))
+                 train=False, ext="webm", num_classes=None):
+        if ann_file.endswith(".csv"):
+            self.samples = read_csv_manifest(ann_file, video_dir)
+        else:
+            with open(labels_file) as f:
+                label_map = {k: int(v) for k, v in json.load(f).items()}
+            with open(ann_file) as f:
+                ann = json.load(f)
+            self.samples = []
+            for a in ann:
+                tmpl = a["template"].replace("[", "").replace("]", "")
+                self.samples.append((os.path.join(video_dir, f"{a['id']}.{ext}"), label_map[tmpl]))
+        if num_classes is not None:
+            labs = [l for _, l in self.samples]
+            if min(labs) < 0 or max(labs) >= num_classes:
+                raise ValueError(f"{ann_file}: labels span [{min(labs)}, {max(labs)}] but "
+                                 f"--num-classes is {num_classes}")
         # fail fast on a wrong --data-root / --video-ext instead of inside a DataLoader worker
         probe = random.Random(0).sample(self.samples, min(20, len(self.samples)))
         missing = [p for p, _ in probe if not os.path.isfile(p)]
         if len(missing) == len(probe):
             raise FileNotFoundError(
                 f"none of {len(probe)} sampled videos exist, e.g. {missing[0]}. Check --data-root "
-                f"(folder holding <id>.{ext}) and --video-ext; the paths in pretrain_train.txt show the real folder.")
+                f"(folder holding <id>.{ext}) and --video-ext, or the paths in the csv manifest.")
         if missing:
             print(f"[data] WARNING {len(missing)}/{len(probe)} sampled videos missing, e.g. {missing[0]}")
         self.frames, self.frame_step, self.img_size, self.train = frames, frame_step, img_size, train
-        self.mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
-        self.std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
 
     def __len__(self):
         return len(self.samples)
@@ -379,36 +407,52 @@ class SSv2Dataset(torch.utils.data.Dataset):
             H, W = x.shape[-2:]
             top, left = int(round((H - s) / 2.0)), int(round((W - s) / 2.0))
             x = x[..., top:top + s, left:left + s]
-        return (x - self.mean) / self.std
+        return x                                                 # [T, 3, s, s] float in ~[0, 1]
 
     def __getitem__(self, i):
         from decord import VideoReader, cpu
-        path, label = self.samples[i]
-        try:
-            vr = VideoReader(path, num_threads=1, ctx=cpu(0))
-            frames = vr.get_batch(list(self._frame_indices(len(vr)))).asnumpy()   # [T, H, W, 3] uint8
-        except Exception as e:
-            raise RuntimeError(f"failed to decode {path}: {e}") from e
+        for attempt in range(32):
+            path, label = self.samples[i]
+            try:
+                vr = VideoReader(path, num_threads=1, ctx=cpu(0))
+                frames = vr.get_batch(list(self._frame_indices(len(vr)))).asnumpy()   # [T, H, W, 3] uint8
+                break
+            except Exception as e:
+                print(f"[data] WARNING failed to decode {path} ({type(e).__name__}: {str(e)[:120]}); "
+                      f"using another video", flush=True)
+                i = random.randrange(len(self.samples))
+        else:
+            raise RuntimeError("32 videos in a row failed to decode; check the manifest paths")
         x = torch.from_numpy(frames).permute(0, 3, 1, 2).float().div_(255)    # [T, 3, H, W]
         x = self._transform(x)
-        return x.permute(1, 0, 2, 3).contiguous(), label                       # [3, T, H, W]
+        # uint8 transport: 4x less worker / shared memory and host->GPU traffic than float32 (a K400
+        # run with 46 workers was OOM-killed). Normalised on the GPU in encode(). Rounding to 1/255
+        # after the resize is below the bf16 rounding the encoder applies to its input anyway.
+        x = x.mul_(255).round_().clamp_(0, 255).to(torch.uint8)
+        return x.permute(1, 0, 2, 3).contiguous(), label                       # [3, T, H, W] uint8
 
 
 def build_loader(args, split, train_transform):
-    """SSv2 loader yielding (clip [B,3,T,H,W] float, ImageNet-normalised, label [B] long)."""
+    """Loader yielding (clip [B,3,T,H,W] uint8, label [B] long); encode() normalises on the GPU.
+    SSv2 .json manifests need --data-root and --labels-file; .csv manifests (K400, Diving48) do not."""
     ann = {"train": args.train_manifest, "val": args.val_manifest}[split]
-    for name, val in [("--data-root", args.data_root), (f"--{split}-manifest", ann),
-                      ("--labels-file", args.labels_file)]:
+    required = [(f"--{split}-manifest", ann)]
+    if not (ann or "").endswith(".csv"):
+        required += [("--data-root", args.data_root), ("--labels-file", args.labels_file)]
+    for name, val in required:
         if not val:
             raise ValueError(f"{name} is required")
     ds = SSv2Dataset(args.data_root, ann, args.labels_file, args.frames, args.frame_step,
-                     args.img_size, train=train_transform, ext=args.video_ext)
+                     args.img_size, train=train_transform, ext=args.video_ext,
+                     num_classes=args.num_classes)
     print(f"[data] {split}: {len(ds)} videos ({'train' if train_transform else 'val'} transform)")
     extra = {"prefetch_factor": args.prefetch_factor} if args.num_workers > 0 else {}  # torch 1.x rejects it at 0 workers
     return torch.utils.data.DataLoader(
         ds, batch_size=args.batch_size, shuffle=train_transform, drop_last=False,
         num_workers=args.num_workers, pin_memory=args.pin_mem,
-        persistent_workers=args.num_workers > 0, **extra)
+        # only the train loader keeps its workers between epochs: persistent val workers sat idle
+        # holding their memory during the next train pass (K400 OOM at the start of epoch 1)
+        persistent_workers=args.num_workers > 0 and split == "train", **extra)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -432,7 +476,11 @@ def build_token_index(frame_indices, info, img_size, num_frames):
 
 @torch.no_grad()
 def encode(encoder, clip, token_index=None):
-    """bf16 autocast forward -> tokens [B, N, D] (float32)."""
+    """uint8 clip [B,3,T,H,W] -> ImageNet-normalised -> bf16 autocast forward -> tokens [B, N, D] float32."""
+    if clip.dtype == torch.uint8:
+        mean = torch.tensor(IMAGENET_MEAN, device=clip.device).view(1, 3, 1, 1, 1)
+        std = torch.tensor(IMAGENET_STD, device=clip.device).view(1, 3, 1, 1, 1)
+        clip = (clip.float().div_(255) - mean) / std
     with torch.autocast(device_type=clip.device.type, dtype=torch.bfloat16,
                         enabled=clip.device.type == "cuda"):
         tokens = encoder(clip)
