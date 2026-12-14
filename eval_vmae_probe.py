@@ -10,7 +10,8 @@ Shared front half (both modes)
                                      pretrain_videomae_small_patch16_224), load the ckpt strictly, keep only
                                      .encoder (decoder dropped); forward_features with no mask -> [B, N, D],
                                      freeze (eval + requires_grad=False). Returns (encoder, info).
-  3. build_loader                  : SSv2 train/val, 16 frames, frame_step 2, 224px, ImageNet mean/std.
+  3. build_loader                  : SSv2 (.json) or K400 / Diving48 (.csv) train/val, 16 frames, frame_step 2,
+                                     224px; uint8 clips, ImageNet mean/std applied on the GPU in encode.
                                      train: RandomResizedCrop scale (0.3,1.0), ratio (0.75,1.35), NO hflip.
                                      val  : deterministic resize + center crop.
                                      Yields (clip [B,3,T,H,W], label [B]).
@@ -380,8 +381,6 @@ class SSv2Dataset(torch.utils.data.Dataset):
         if missing:
             print(f"[data] WARNING {len(missing)}/{len(probe)} sampled videos missing, e.g. {missing[0]}")
         self.frames, self.frame_step, self.img_size, self.train = frames, frame_step, img_size, train
-        self.mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
-        self.std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
 
     def __len__(self):
         return len(self.samples)
@@ -408,7 +407,7 @@ class SSv2Dataset(torch.utils.data.Dataset):
             H, W = x.shape[-2:]
             top, left = int(round((H - s) / 2.0)), int(round((W - s) / 2.0))
             x = x[..., top:top + s, left:left + s]
-        return (x - self.mean) / self.std
+        return x                                                 # [T, 3, s, s] float in ~[0, 1]
 
     def __getitem__(self, i):
         from decord import VideoReader, cpu
@@ -426,11 +425,15 @@ class SSv2Dataset(torch.utils.data.Dataset):
             raise RuntimeError("32 videos in a row failed to decode; check the manifest paths")
         x = torch.from_numpy(frames).permute(0, 3, 1, 2).float().div_(255)    # [T, 3, H, W]
         x = self._transform(x)
-        return x.permute(1, 0, 2, 3).contiguous(), label                       # [3, T, H, W]
+        # uint8 transport: 4x less worker / shared memory and host->GPU traffic than float32 (a K400
+        # run with 46 workers was OOM-killed). Normalised on the GPU in encode(). Rounding to 1/255
+        # after the resize is below the bf16 rounding the encoder applies to its input anyway.
+        x = x.mul_(255).round_().clamp_(0, 255).to(torch.uint8)
+        return x.permute(1, 0, 2, 3).contiguous(), label                       # [3, T, H, W] uint8
 
 
 def build_loader(args, split, train_transform):
-    """Loader yielding (clip [B,3,T,H,W] float, ImageNet-normalised, label [B] long).
+    """Loader yielding (clip [B,3,T,H,W] uint8, label [B] long); encode() normalises on the GPU.
     SSv2 .json manifests need --data-root and --labels-file; .csv manifests (K400, Diving48) do not."""
     ann = {"train": args.train_manifest, "val": args.val_manifest}[split]
     required = [(f"--{split}-manifest", ann)]
@@ -447,7 +450,9 @@ def build_loader(args, split, train_transform):
     return torch.utils.data.DataLoader(
         ds, batch_size=args.batch_size, shuffle=train_transform, drop_last=False,
         num_workers=args.num_workers, pin_memory=args.pin_mem,
-        persistent_workers=args.num_workers > 0, **extra)
+        # only the train loader keeps its workers between epochs: persistent val workers sat idle
+        # holding their memory during the next train pass (K400 OOM at the start of epoch 1)
+        persistent_workers=args.num_workers > 0 and split == "train", **extra)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -471,7 +476,11 @@ def build_token_index(frame_indices, info, img_size, num_frames):
 
 @torch.no_grad()
 def encode(encoder, clip, token_index=None):
-    """bf16 autocast forward -> tokens [B, N, D] (float32)."""
+    """uint8 clip [B,3,T,H,W] -> ImageNet-normalised -> bf16 autocast forward -> tokens [B, N, D] float32."""
+    if clip.dtype == torch.uint8:
+        mean = torch.tensor(IMAGENET_MEAN, device=clip.device).view(1, 3, 1, 1, 1)
+        std = torch.tensor(IMAGENET_STD, device=clip.device).view(1, 3, 1, 1, 1)
+        clip = (clip.float().div_(255) - mean) / std
     with torch.autocast(device_type=clip.device.type, dtype=torch.bfloat16,
                         enabled=clip.device.type == "cuda"):
         tokens = encoder(clip)

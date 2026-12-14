@@ -12,7 +12,7 @@
 # mean-pool linear head, Adam lr 1e-3, 10 epochs, bs 128, 16 frames, frame_step 2, 224 px,
 # same manifests (K400 train_labeled_nonempty / val_labeled, Diving48 train_v2 / test_v2).
 #SBATCH --job-name=probe_vmae_mix
-#SBATCH --partition=a100_short
+#SBATCH --partition=a100_short,radiology   # starts on whichever has a free A100 first
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:a100:1
