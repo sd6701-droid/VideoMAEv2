@@ -131,7 +131,7 @@ class PretrainVisionTransformerEncoder(nn.Module):
 
         for blk in self.blocks:
             if self.with_cp:
-                x_vis = cp.checkpoint(blk, x_vis)
+                x_vis = cp.checkpoint(blk, x_vis, use_reentrant=False)
             else:
                 x_vis = blk(x_vis)
 
@@ -223,7 +223,7 @@ class PretrainVisionTransformerDecoder(nn.Module):
     def forward(self, x, return_token_num):
         for blk in self.blocks:
             if self.with_cp:
-                x = cp.checkpoint(blk, x)
+                x = cp.checkpoint(blk, x, use_reentrant=False)
             else:
                 x = blk(x)
 
@@ -369,7 +369,7 @@ def pretrain_videomae_small_patch16_224(pretrained=False, **kwargs):
         encoder_depth=12,
         encoder_num_heads=6,
         encoder_num_classes=0,
-        decoder_num_classes=1536,  # 16 * 16 * 3 * 2
+        decoder_num_classes=3 * kwargs.get('tubelet_size', 2) * 16 * 16,
         decoder_embed_dim=192,
         decoder_num_heads=3,
         mlp_ratio=4,
@@ -392,7 +392,7 @@ def pretrain_videomae_base_patch16_224(pretrained=False, **kwargs):
         encoder_depth=12,
         encoder_num_heads=12,
         encoder_num_classes=0,
-        decoder_num_classes=1536,  # 16 * 16 * 3 * 2
+        decoder_num_classes=3 * kwargs.get('tubelet_size', 2) * 16 * 16,
         decoder_embed_dim=384,
         decoder_num_heads=6,
         mlp_ratio=4,
@@ -415,7 +415,7 @@ def pretrain_videomae_large_patch16_224(pretrained=False, **kwargs):
         encoder_depth=24,
         encoder_num_heads=16,
         encoder_num_classes=0,
-        decoder_num_classes=1536,  # 16 * 16 * 3 * 2
+        decoder_num_classes=3 * kwargs.get('tubelet_size', 2) * 16 * 16,
         decoder_embed_dim=512,
         decoder_num_heads=8,
         mlp_ratio=4,
@@ -438,7 +438,7 @@ def pretrain_videomae_huge_patch16_224(pretrained=False, **kwargs):
         encoder_depth=32,
         encoder_num_heads=16,
         encoder_num_classes=0,
-        decoder_num_classes=1536,  # 16 * 16 * 3 * 2
+        decoder_num_classes=3 * kwargs.get('tubelet_size', 2) * 16 * 16,
         decoder_embed_dim=512,
         decoder_num_heads=8,
         mlp_ratio=4,
@@ -461,7 +461,7 @@ def pretrain_videomae_giant_patch14_224(pretrained=False, **kwargs):
         encoder_depth=40,
         encoder_num_heads=16,
         encoder_num_classes=0,
-        decoder_num_classes=1176,  # 14 * 14 * 3 * 2,
+        decoder_num_classes=3 * kwargs.get('tubelet_size', 2) * 14 * 14,
         decoder_embed_dim=512,
         decoder_num_heads=8,
         mlp_ratio=48 / 11,

@@ -419,7 +419,8 @@ def main(args):
             lr_schedule_values=lr_schedule_values,
             wd_schedule_values=wd_schedule_values,
             patch_size=patch_size[0],
-            normlize_target=args.normlize_target)
+            normlize_target=args.normlize_target,
+            tubelet_size=args.tubelet_size)
         if args.output_dir:
             _epoch = epoch + 1
             if _epoch % args.save_ckpt_freq == 0 or _epoch == args.epochs:
