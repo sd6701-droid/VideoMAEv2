@@ -98,6 +98,10 @@ def parse_args(argv=None):
     ap.add_argument("--frame-indices", type=int, nargs="+", default=None,
                     help="keep only tokens of these frames (default: all)")
 
+    ap.add_argument("--encode-micro-batch", type=int, default=0,
+                    help="run the frozen encoder in chunks of this many clips (same tokens, less GPU memory; "
+                         "needed for tubelet 1 = 3136 tokens); 0 = whole batch")
+
     # --- data ---
     ap.add_argument("--data-root", type=str, default=None,
                     help="SSv2 video dir (<id>.webm); for .csv manifests only used to resolve relative paths")
@@ -227,14 +231,17 @@ class PretrainEncoder(nn.Module):
     -> + sinusoid pos_embed -> blocks -> norm. No CLS token; token order is (t, h, w).
     """
 
-    def __init__(self, encoder):
+    def __init__(self, encoder, micro_batch=0):
         super().__init__()
         self.encoder = encoder
+        self.micro_batch = micro_batch                           # 0 = whole batch at once
 
     def forward(self, x):                                        # [B, 3, T, H, W]
         mask = torch.zeros(x.size(0), self.encoder.patch_embed.num_patches,
                            dtype=torch.bool, device=x.device)    # False = visible
-        return self.encoder.forward_features(x, mask)            # [B, N, D]
+        mb = self.micro_batch or x.size(0)
+        return torch.cat([self.encoder.forward_features(x[i:i + mb], mask[i:i + mb])
+                          for i in range(0, x.size(0), mb)])     # [B, N, D]
 
 
 def build_encoder(args, device):
@@ -273,7 +280,7 @@ def build_encoder(args, device):
     model.load_state_dict(sd, strict=True)                      # every encoder AND decoder key must match
     print(f"[ckpt] built {model_name} (tubelet={tubelet}, decoder_depth={decoder_depth}), loaded strict=True")
 
-    enc = PretrainEncoder(model.encoder).to(device).eval()
+    enc = PretrainEncoder(model.encoder, args.encode_micro_batch).to(device).eval()
     del model                                                   # drop decoder, encoder_to_decoder, mask_token
     enc.requires_grad_(False)
 
